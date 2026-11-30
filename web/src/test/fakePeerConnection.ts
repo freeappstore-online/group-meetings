@@ -1,0 +1,104 @@
+/**
+ * Minimal RTCPeerConnection double for the call-manager tests. It models the
+ * signaling state machine closely enough to exercise offer/answer glare and
+ * early ICE buffering without a real browser.
+ */
+export class FakePeerConnection {
+  localDescription: RTCSessionDescription | null = null;
+  remoteDescription: RTCSessionDescription | null = null;
+  signalingState: RTCSignalingState = "stable";
+  connectionState: RTCPeerConnectionState = "new";
+  closed = false;
+  rollbackCount = 0;
+  iceRestarted = false;
+  addedTracks: MediaStreamTrack[] = [];
+  addedCandidates: RTCIceCandidateInit[] = [];
+
+  onicecandidate: ((event: { candidate: RTCIceCandidate | null }) => void) | null = null;
+  ontrack: ((event: { streams: MediaStream[] }) => void) | null = null;
+  onconnectionstatechange: (() => void) | null = null;
+  onnegotiationneeded: (() => void) | null = null;
+
+  async createOffer(): Promise<RTCSessionDescriptionInit> {
+    return { type: "offer", sdp: `offer-${Math.random().toString(16).slice(2)}` };
+  }
+
+  async createAnswer(): Promise<RTCSessionDescriptionInit> {
+    return { type: "answer", sdp: `answer-${Math.random().toString(16).slice(2)}` };
+  }
+
+  async setLocalDescription(
+    description?: RTCLocalSessionDescriptionInit,
+  ): Promise<void> {
+    if (description?.type === "rollback") {
+      this.rollbackCount += 1;
+      this.localDescription = null;
+      this.signalingState = "stable";
+      return;
+    }
+
+    let next = description;
+    if (!next) {
+      next =
+        this.signalingState === "have-remote-offer"
+          ? await this.createAnswer()
+          : await this.createOffer();
+    }
+    this.localDescription = {
+      type: next.type ?? "offer",
+      sdp: next.sdp ?? "",
+    } as RTCSessionDescription;
+    this.signalingState =
+      next.type === "offer" ? "have-local-offer" : "stable";
+  }
+
+  async setRemoteDescription(
+    description: RTCSessionDescriptionInit,
+  ): Promise<void> {
+    this.remoteDescription = {
+      type: description.type,
+      sdp: description.sdp ?? "",
+    } as RTCSessionDescription;
+    this.signalingState =
+      description.type === "offer" ? "have-remote-offer" : "stable";
+  }
+
+  async addIceCandidate(candidate?: RTCIceCandidateInit | null): Promise<void> {
+    if (candidate) this.addedCandidates.push(candidate);
+  }
+
+  addTrack(track: MediaStreamTrack): RTCRtpSender {
+    this.addedTracks.push(track);
+    return { track } as RTCRtpSender;
+  }
+
+  getSenders(): RTCRtpSender[] {
+    return this.addedTracks.map((track) => ({ track }) as RTCRtpSender);
+  }
+
+  restartIce(): void {
+    this.iceRestarted = true;
+  }
+
+  close(): void {
+    this.closed = true;
+    this.connectionState = "closed";
+  }
+
+  emitNegotiationNeeded(): void {
+    this.onnegotiationneeded?.();
+  }
+
+  emitIceCandidate(candidate: RTCIceCandidateInit): void {
+    this.onicecandidate?.({ candidate: candidate as RTCIceCandidate });
+  }
+
+  emitTrack(_track: MediaStreamTrack, stream: MediaStream): void {
+    this.ontrack?.({ streams: [stream] });
+  }
+
+  simulateConnected(): void {
+    this.connectionState = "connected";
+    this.onconnectionstatechange?.();
+  }
+}

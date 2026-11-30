@@ -23,7 +23,7 @@ export interface LobbyScreenProps {
   onJoin: (payload: LobbyJoinPayload) => void;
   onBack: () => void;
   signedIn?: boolean;
-  onSignIn?: (provider: SignInProvider) => void;
+  onSignIn?: (provider: SignInProvider, displayName: string) => void;
 }
 
 const PROVIDERS: Array<{ id: SignInProvider; label: string }> = [
@@ -417,7 +417,7 @@ export function LobbyScreen({
                   <button
                     key={provider.id}
                     type="button"
-                    onClick={() => onSignIn?.(provider.id)}
+                    onClick={() => onSignIn?.(provider.id, displayName.trim())}
                     className="rounded-md border border-line-strong bg-paper px-3 py-2 text-sm font-semibold text-ink hover:bg-paper-deep focus:outline-none focus:ring-2 focus:ring-accent"
                   >
                     Continue with {provider.label}

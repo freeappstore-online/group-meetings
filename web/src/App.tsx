@@ -118,11 +118,11 @@ export default function App() {
     });
   };
 
-  const handleSignIn = (provider: SignInProvider) => {
+  const handleSignIn = (provider: SignInProvider, displayName: string) => {
     if (!roomId) return;
     // sessionStorage survives the OAuth redirect in this tab, so the invite,
-    // role, and name come back exactly as the person left them.
-    saveLobbyDraft({ roomId, role, displayName: draft?.displayName ?? "" });
+    // role, and current name come back exactly as the person left them.
+    saveLobbyDraft({ roomId, role, displayName });
     fas.auth.signIn(provider);
   };
 

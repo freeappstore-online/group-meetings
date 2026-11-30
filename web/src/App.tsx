@@ -1,9 +1,10 @@
 import { type FormEvent, useEffect, useRef, useState } from "react";
-import { initApp } from "@freeappstore/sdk";
+import { initApp, type User } from "@freeappstore/sdk";
 import { type NavItem, Shell } from "@freeappstore/sdk/ui";
 import { Icon } from "./components/icons";
 import {
   type LobbyJoinPayload,
+  type SignInProvider,
   LobbyScreen,
 } from "./components/LobbyScreen";
 import {
@@ -32,11 +33,28 @@ const ABOUT = "One-to-one browser video meetings on FreeAppStore.";
 interface JoinedPreview {
   displayName: string;
   stream: MediaStream | null;
+  muted: boolean;
+  cameraOff: boolean;
 }
 
 export default function App() {
   const [path, setPath] = useState<string>(() => window.location.pathname);
   const [joined, setJoined] = useState<JoinedPreview | null>(null);
+  const [user, setUser] = useState<User | null>(fas.auth.user);
+
+  useEffect(() => {
+    let alive = true;
+    const unsubscribe = fas.auth.onChange((next) => {
+      if (alive) setUser(next);
+    });
+    // Captures the OAuth callback session once, before the lobby decides
+    // whether Join needs a sign-in. Concurrent calls share the same promise.
+    void fas.auth.init();
+    return () => {
+      alive = false;
+      unsubscribe();
+    };
+  }, []);
 
   useEffect(() => {
     const sync = () => setPath(window.location.pathname);
@@ -76,7 +94,28 @@ export default function App() {
   const handleJoin = (payload: LobbyJoinPayload) => {
     if (!roomId) return;
     saveLobbyDraft({ roomId, role, displayName: payload.displayName });
-    setJoined({ displayName: payload.displayName, stream: payload.stream });
+    // Every call starts muted with the camera off. People opt in from the
+    // in-call controls, so a shared screen never exposes them unexpectedly.
+    payload.stream?.getAudioTracks().forEach((track) => {
+      track.enabled = false;
+    });
+    payload.stream?.getVideoTracks().forEach((track) => {
+      track.enabled = false;
+    });
+    setJoined({
+      displayName: payload.displayName,
+      stream: payload.stream,
+      muted: true,
+      cameraOff: true,
+    });
+  };
+
+  const handleSignIn = (provider: SignInProvider) => {
+    if (!roomId) return;
+    // sessionStorage survives the OAuth redirect in this tab, so the invite,
+    // role, and name come back exactly as the person left them.
+    saveLobbyDraft({ roomId, role, displayName: draft?.displayName ?? "" });
+    fas.auth.signIn(provider);
   };
 
   return (
@@ -87,6 +126,8 @@ export default function App() {
             roomId={roomId}
             displayName={joined.displayName}
             stream={joined.stream}
+            muted={joined.muted}
+            cameraOff={joined.cameraOff}
             onLeave={() => {
               stopJoinedStream();
               navigate("/");
@@ -102,6 +143,8 @@ export default function App() {
             }
             onJoin={handleJoin}
             onBack={() => navigate("/")}
+            signedIn={user !== null}
+            onSignIn={handleSignIn}
           />
         )
       ) : (
@@ -242,11 +285,15 @@ function CallPreview({
   roomId,
   displayName,
   stream,
+  muted,
+  cameraOff,
   onLeave,
 }: {
   roomId: string;
   displayName: string;
   stream: MediaStream | null;
+  muted: boolean;
+  cameraOff: boolean;
   onLeave: () => void;
 }) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -272,24 +319,33 @@ function CallPreview({
               Room {roomId.slice(0, 12)} · {displayName}
             </p>
           </div>
-          <span className="rounded-full bg-amber-400/15 px-2.5 py-1 text-[11px] font-medium text-amber-200">
-            Waiting for call stage
-          </span>
+          <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+            <span className="rounded-full bg-white/10 px-2.5 py-1 font-medium text-neutral-200">
+              {muted ? "Muted" : "Mic on"}
+            </span>
+            <span className="rounded-full bg-white/10 px-2.5 py-1 font-medium text-neutral-200">
+              {cameraOff ? "Camera off" : "Camera on"}
+            </span>
+          </div>
         </div>
         <div className="mt-4 grid gap-3 sm:grid-cols-2">
           <div className="relative aspect-video overflow-hidden rounded-xl bg-neutral-900">
-            <video
-              ref={videoRef}
-              autoPlay
-              muted
-              playsInline
-              className="h-full w-full object-cover [transform:scaleX(-1)]"
-            />
-            {!stream ? (
-              <div className="absolute inset-0 flex items-center justify-center text-sm text-neutral-400">
-                Camera is off
+            {cameraOff || !stream ? (
+              <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-neutral-400">
+                <span className="flex h-14 w-14 items-center justify-center rounded-full bg-white/10 text-lg font-semibold text-white">
+                  {displayName.slice(0, 1).toUpperCase()}
+                </span>
+                <span className="text-sm">Camera is off</span>
               </div>
-            ) : null}
+            ) : (
+              <video
+                ref={videoRef}
+                autoPlay
+                muted
+                playsInline
+                className="h-full w-full object-cover [transform:scaleX(-1)]"
+              />
+            )}
           </div>
           <div className="flex aspect-video items-center justify-center rounded-xl border border-dashed border-neutral-700 text-sm text-neutral-400">
             The other person will appear here

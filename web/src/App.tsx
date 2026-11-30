@@ -1,6 +1,11 @@
-import { type FormEvent, useEffect, useState } from "react";
+import { type FormEvent, useEffect, useRef, useState } from "react";
 import { initApp } from "@freeappstore/sdk";
-import { type NavItem, PageHeader, Shell } from "@freeappstore/sdk/ui";
+import { type NavItem, Shell } from "@freeappstore/sdk/ui";
+import { Icon } from "./components/icons";
+import {
+  type LobbyJoinPayload,
+  LobbyScreen,
+} from "./components/LobbyScreen";
 import {
   type CallRole,
   createRoomId,
@@ -18,14 +23,20 @@ const NAV: NavItem[] = [
     label: "Meetings",
     href: "/",
     title: "Group Meetings",
-    icon: <Icon d="M15 10l4.55-2.28A1 1 0 0 1 21 8.62v6.76a1 1 0 0 1-1.45.9L15 14M5 18h8a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2z" />,
+    icon: <Icon name="video" size={20} />,
   },
 ];
 
 const ABOUT = "One-to-one browser video meetings on FreeAppStore.";
 
+interface JoinedPreview {
+  displayName: string;
+  stream: MediaStream | null;
+}
+
 export default function App() {
   const [path, setPath] = useState<string>(() => window.location.pathname);
+  const [joined, setJoined] = useState<JoinedPreview | null>(null);
 
   useEffect(() => {
     const sync = () => setPath(window.location.pathname);
@@ -33,12 +44,20 @@ export default function App() {
     return () => window.removeEventListener("popstate", sync);
   }, []);
 
+  const stopJoinedStream = () => {
+    joined?.stream?.getTracks().forEach((track) => track.stop());
+    setJoined(null);
+  };
+
   const navigate = (href: string) => {
+    stopJoinedStream();
     window.history.pushState(null, "", href);
     setPath(window.location.pathname);
   };
 
   const roomId = parseRoomIdFromPath(path);
+  const draft = roomId ? loadLobbyDraft(roomId) : null;
+  const role: CallRole = draft?.role ?? "guest";
 
   const handleCreateMeeting = () => {
     const newId = createRoomId();
@@ -54,18 +73,43 @@ export default function App() {
     navigate(`/room/${targetRoomId}`);
   };
 
+  const handleJoin = (payload: LobbyJoinPayload) => {
+    if (!roomId) return;
+    saveLobbyDraft({ roomId, role, displayName: payload.displayName });
+    setJoined({ displayName: payload.displayName, stream: payload.stream });
+  };
+
   return (
     <Shell app={fas} appName="group-meetings" nav={NAV} onNavigate={navigate} about={ABOUT}>
-      <div className="mx-auto w-full max-w-4xl p-4 sm:p-8">
-        {roomId ? (
-          <LobbyPlaceholder roomId={roomId} onBack={() => navigate("/")} />
-        ) : (
-          <LandingScreen
-            onCreateMeeting={handleCreateMeeting}
-            onOpenInvite={handleOpenInvite}
+      {roomId ? (
+        joined ? (
+          <CallPreview
+            roomId={roomId}
+            displayName={joined.displayName}
+            stream={joined.stream}
+            onLeave={() => {
+              stopJoinedStream();
+              navigate("/");
+            }}
           />
-        )}
-      </div>
+        ) : (
+          <LobbyScreen
+            roomId={roomId}
+            role={role}
+            initialDisplayName={draft?.displayName ?? ""}
+            onDisplayNameChange={(displayName) =>
+              saveLobbyDraft({ roomId, role, displayName })
+            }
+            onJoin={handleJoin}
+            onBack={() => navigate("/")}
+          />
+        )
+      ) : (
+        <LandingScreen
+          onCreateMeeting={handleCreateMeeting}
+          onOpenInvite={handleOpenInvite}
+        />
+      )}
     </Shell>
   );
 }
@@ -91,80 +135,175 @@ function LandingScreen({ onCreateMeeting, onOpenInvite }: LandingProps) {
   };
 
   return (
-    <main className="space-y-6">
-      <PageHeader
-        title="Video meetings"
-        description="Start a quick one-to-one call or open an invite link. No sign-in needed to check your camera and mic."
-      />
+    <main className="mx-auto w-full max-w-4xl px-4 py-8 sm:px-6 sm:py-12">
+      <div className="grid items-center gap-8 md:grid-cols-[1.15fr_1fr]">
+        <section>
+          <p className="inline-flex items-center gap-2 rounded-full bg-accent-soft px-3 py-1 text-xs font-semibold text-accent-deep">
+            <Icon name="users" size={14} />
+            One-to-one meetings
+          </p>
+          <h1 className="mt-4 text-3xl font-semibold leading-tight text-ink sm:text-4xl">
+            Meet face to face,
+            <br />
+            without the meeting sprawl.
+          </h1>
+          <p className="mt-3 max-w-md text-sm leading-relaxed text-muted sm:text-base">
+            Start a room, share the invite, and check your camera and mic before anyone
+            joins. No downloads and no account needed to look around.
+          </p>
+          <div className="mt-6 flex flex-col gap-2 sm:flex-row">
+            <button
+              type="button"
+              onClick={onCreateMeeting}
+              className="inline-flex items-center justify-center gap-2 rounded-md bg-accent px-5 py-3 text-sm font-semibold text-white shadow-sm hover:bg-accent-hover focus:outline-none focus:ring-2 focus:ring-accent focus:ring-offset-2 focus:ring-offset-paper"
+            >
+              <Icon name="video" size={18} />
+              New meeting
+            </button>
+            <a
+              href="#join-code"
+              className="inline-flex items-center justify-center gap-2 rounded-md border border-line-strong bg-panel px-5 py-3 text-sm font-semibold text-ink hover:bg-paper-deep focus:outline-none focus:ring-2 focus:ring-accent"
+            >
+              <Icon name="link" size={18} />
+              Join with a code
+            </a>
+          </div>
+        </section>
 
-      <section className="rounded-lg border border-line bg-panel p-5 space-y-4">
-        <h2 className="text-lg font-semibold text-ink">Start a new meeting</h2>
-        <button
-          type="button"
-          onClick={onCreateMeeting}
-          className="rounded-md bg-accent px-4 py-2.5 text-sm font-semibold text-white hover:bg-accent-hover focus:outline-none focus:ring-2 focus:ring-accent"
+        <section
+          aria-label="Meeting preview"
+          className="relative overflow-hidden rounded-2xl border border-line bg-[radial-gradient(circle_at_30%_20%,#1e3a8a,#030712)] p-4 shadow-lg"
         >
-          New meeting link
-        </button>
-      </section>
+          <div className="aspect-video rounded-xl border border-white/10 bg-black/20 p-3">
+            <div className="grid h-full grid-cols-2 gap-2">
+              <div className="flex items-center justify-center rounded-lg bg-white/10">
+                <span className="flex h-12 w-12 items-center justify-center rounded-full bg-white/15 text-sm font-semibold text-white">
+                  AC
+                </span>
+              </div>
+              <div className="flex items-center justify-center rounded-lg bg-white/5">
+                <span className="flex h-12 w-12 items-center justify-center rounded-full bg-white/10 text-sm font-semibold text-white/80">
+                  JM
+                </span>
+              </div>
+            </div>
+          </div>
+          <div className="mt-3 flex items-center justify-between text-[11px] text-neutral-400">
+            <span className="inline-flex items-center gap-1.5">
+              <span className="h-2 w-2 rounded-full bg-mint" />
+              Camera check before you join
+            </span>
+            <span>2 people max</span>
+          </div>
+        </section>
+      </div>
 
-      <section className="rounded-lg border border-line bg-panel p-5">
-        <form onSubmit={handleSubmit} className="space-y-3">
-          <label htmlFor="invite-input" className="block text-sm font-medium text-ink">
-            Join with an invite link or code
+      <section
+        id="join-code"
+        className="mt-10 rounded-2xl border border-line bg-panel p-5 sm:p-6"
+      >
+        <h2 className="text-lg font-semibold text-ink">Join with an invite</h2>
+        <p className="mt-1 text-sm text-muted">
+          Paste the link someone shared with you, or just the room code.
+        </p>
+        <form onSubmit={handleSubmit} className="mt-4 space-y-3">
+          <label htmlFor="invite-input" className="sr-only">
+            Invite link or room code
           </label>
           <div className="flex flex-col gap-2 sm:flex-row">
             <input
               id="invite-input"
               type="text"
               value={inviteInput}
-              onChange={(e) => setInviteInput(e.currentTarget.value)}
-              placeholder="https://.../room/..."
-              className="flex-1 rounded-md border border-line-strong bg-paper px-3 py-2 text-sm text-ink"
+              onChange={(event) => setInviteInput(event.currentTarget.value)}
+              placeholder="https://…/room/…"
+              className="min-w-0 flex-1 rounded-md border border-line-strong bg-paper px-3 py-2.5 text-sm text-ink placeholder:text-muted focus:outline-none focus:ring-2 focus:ring-accent"
             />
             <button
               type="submit"
-              className="rounded-md border border-line-strong bg-paper px-4 py-2 text-sm font-medium text-ink hover:bg-paper-deep"
+              className="rounded-md border border-line-strong bg-paper px-4 py-2.5 text-sm font-semibold text-ink hover:bg-paper-deep focus:outline-none focus:ring-2 focus:ring-accent"
             >
               Open lobby
             </button>
           </div>
-          {error ? <p role="alert" className="text-sm text-danger">{error}</p> : null}
+          {error ? (
+            <p role="alert" className="text-sm text-danger">
+              {error}
+            </p>
+          ) : null}
         </form>
       </section>
     </main>
   );
 }
 
-/** Temporary placeholder — we replace this with real LobbyScreen in Step 2. */
-function LobbyPlaceholder({ roomId, onBack }: { roomId: string; onBack: () => void }) {
-  const draft = loadLobbyDraft(roomId);
-  const role: CallRole = draft?.role ?? "guest";
+/** Temporary call surface until the WebRTC call stage lands. */
+function CallPreview({
+  roomId,
+  displayName,
+  stream,
+  onLeave,
+}: {
+  roomId: string;
+  displayName: string;
+  stream: MediaStream | null;
+  onLeave: () => void;
+}) {
+  const videoRef = useRef<HTMLVideoElement | null>(null);
 
-  return (
-    <main className="space-y-4">
-      <PageHeader
-        title="Meeting lobby"
-        description={`Room ${roomId.slice(0, 8)}… (${role})`}
-      />
-      <p className="text-sm text-muted">
-        Step 1 routing works! In Step 2 we’ll add the camera preview, mic meter, and device pickers here.
-      </p>
-      <button
-        type="button"
-        onClick={onBack}
-        className="rounded-md border border-line-strong px-3 py-2 text-sm text-ink"
-      >
-        Back
-      </button>
-    </main>
+  useEffect(() => {
+    if (videoRef.current) videoRef.current.srcObject = stream;
+  }, [stream]);
+
+  useEffect(
+    () => () => {
+      stream?.getTracks().forEach((track) => track.stop());
+    },
+    [stream],
   );
-}
 
-function Icon({ d }: { d: string }) {
   return (
-    <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-      <path d={d} />
-    </svg>
+    <main className="mx-auto w-full max-w-5xl px-4 py-6 sm:px-6">
+      <div className="relative overflow-hidden rounded-2xl border border-neutral-800 bg-neutral-950 p-4 text-white shadow-lg">
+        <div className="flex items-center justify-between gap-3">
+          <div>
+            <h1 className="text-lg font-semibold">Meeting lobby preview</h1>
+            <p className="text-xs text-neutral-400">
+              Room {roomId.slice(0, 12)} · {displayName}
+            </p>
+          </div>
+          <span className="rounded-full bg-amber-400/15 px-2.5 py-1 text-[11px] font-medium text-amber-200">
+            Waiting for call stage
+          </span>
+        </div>
+        <div className="mt-4 grid gap-3 sm:grid-cols-2">
+          <div className="relative aspect-video overflow-hidden rounded-xl bg-neutral-900">
+            <video
+              ref={videoRef}
+              autoPlay
+              muted
+              playsInline
+              className="h-full w-full object-cover [transform:scaleX(-1)]"
+            />
+            {!stream ? (
+              <div className="absolute inset-0 flex items-center justify-center text-sm text-neutral-400">
+                Camera is off
+              </div>
+            ) : null}
+          </div>
+          <div className="flex aspect-video items-center justify-center rounded-xl border border-dashed border-neutral-700 text-sm text-neutral-400">
+            The other person will appear here
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={onLeave}
+          className="mt-4 inline-flex items-center gap-2 rounded-md bg-red-500 px-4 py-2.5 text-sm font-semibold text-white hover:bg-red-600 focus:outline-none focus:ring-2 focus:ring-red-300"
+        >
+          <Icon name="phone-off" size={18} />
+          Leave
+        </button>
+      </div>
+    </main>
   );
 }

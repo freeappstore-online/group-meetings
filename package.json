@@ -1,0 +1,21 @@
+{
+  "name": "group-meetings",
+  "private": true,
+  "packageManager": "pnpm@10.30.3",
+  "engines": {
+    "node": ">=22"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "esbuild",
+      "sharp"
+    ]
+  },
+  "scripts": {
+    "dev": "pnpm --filter @group-meetings/web dev",
+    "build": "pnpm --filter @group-meetings/web build",
+    "preview": "pnpm --filter @group-meetings/web preview",
+    "typecheck": "pnpm --filter @group-meetings/web exec tsc -b",
+    "test": "pnpm --filter @group-meetings/web test"
+  }
+}

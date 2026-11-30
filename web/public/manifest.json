@@ -1,6 +1,6 @@
 {
-  "name": "group-meetings",
-  "short_name": "group-meetings",
+  "name": "Group Meetings",
+  "short_name": "Meetings",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#ffffff",
@@ -9,6 +9,16 @@
   "id": "/",
   "scope": "/",
   "min_viewport_width": 320,
+  "permissions": [
+    {
+      "name": "microphone",
+      "reason": "Lets other people hear you during a meeting. You choose when to turn it on."
+    },
+    {
+      "name": "camera",
+      "reason": "Shows your video during a meeting. You choose when to turn it on."
+    }
+  ],
   "icons": [
     {
       "src": "/pwa-192x192.png",

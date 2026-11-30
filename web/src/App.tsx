@@ -1,75 +1,170 @@
-import { type ReactNode, useEffect, useState } from "react";
-import { ConnectedDraft } from "./components/ConnectedDraft";
+import { type FormEvent, useEffect, useState } from "react";
 import { initApp } from "@freeappstore/sdk";
 import { type NavItem, PageHeader, Shell } from "@freeappstore/sdk/ui";
+import {
+  type CallRole,
+  createRoomId,
+  extractRoomId,
+  loadLobbyDraft,
+  parseRoomIdFromPath,
+  saveLobbyDraft,
+} from "./lib/invite";
 
-// "group-meetings" is replaced by the CLI scaffold or deployment flow with this app's id.
+// Single shared SDK instance for the whole app (used by Shell, Auth, and Rooms).
 export const fas = initApp({ appId: "group-meetings" });
 
-// The app's screens. Shell renders them as the topbar navigation: icon + word
-// buttons with the current screen highlighted, collapsing to a menu on phones.
-// The topbar is for navigation only; the app's name shows in the bottom bar.
-// Add one entry per primary screen; `title` becomes the browser tab title.
-// Settings and About are not screens: they live behind the topbar's settings
-// button (Shell's built-in Profile/Settings page, `about` at its bottom).
 const NAV: NavItem[] = [
-  { label: "Home", href: "/", title: "group-meetings", icon: <Icon d="M3 10.5 12 3l9 7.5V21h-6v-6H9v6H3z" /> },
-  { label: "List", href: "/list", title: "List — group-meetings", icon: <Icon d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01" /> },
-  { label: "Stats", href: "/stats", title: "Stats — group-meetings", icon: <Icon d="M4 20V10M10 20V4M16 20v-7M22 20H2" /> },
+  {
+    label: "Meetings",
+    href: "/",
+    title: "Group Meetings",
+    icon: <Icon d="M15 10l4.55-2.28A1 1 0 0 1 21 8.62v6.76a1 1 0 0 1-1.45.9L15 14M5 18h8a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2z" />,
+  },
 ];
 
-// The component for each NAV href. Unknown paths show Home.
-const SCREENS: Record<string, () => ReactNode> = { "/": Home, "/list": List, "/stats": Stats };
+const ABOUT = "One-to-one browser video meetings on FreeAppStore.";
 
 export default function App() {
-  const [path, setPath] = useState(() => window.location.pathname);
+  const [path, setPath] = useState<string>(() => window.location.pathname);
 
-  // Keep the screen in step with the browser's back and forward buttons.
   useEffect(() => {
     const sync = () => setPath(window.location.pathname);
     window.addEventListener("popstate", sync);
     return () => window.removeEventListener("popstate", sync);
   }, []);
 
-  // Nav clicks switch screens without a page load. Shell scrolls to the top
-  // and moves focus to the new screen's PageHeader.
   const navigate = (href: string) => {
     window.history.pushState(null, "", href);
     setPath(window.location.pathname);
   };
 
-  const Screen = SCREENS[path] ?? Home;
+  const roomId = parseRoomIdFromPath(path);
 
-  // The 16px bottom bar shows the app's name with "Save to home screen" in a
-  // browser tab, and with the app's address once installed.
+  const handleCreateMeeting = () => {
+    const newId = createRoomId();
+    saveLobbyDraft({ roomId: newId, role: "host", displayName: "" });
+    navigate(`/room/${newId}`);
+  };
+
+  const handleOpenInvite = (targetRoomId: string) => {
+    const existing = loadLobbyDraft(targetRoomId);
+    if (!existing) {
+      saveLobbyDraft({ roomId: targetRoomId, role: "guest", displayName: "" });
+    }
+    navigate(`/room/${targetRoomId}`);
+  };
+
   return (
-    <Shell app={fas} appName={"group-meetings"} nav={NAV} onNavigate={navigate} about={ABOUT}>
-      <div className="mx-auto w-full max-w-3xl p-4 sm:p-8">
-        <Screen />
+    <Shell app={fas} appName="group-meetings" nav={NAV} onNavigate={navigate} about={ABOUT}>
+      <div className="mx-auto w-full max-w-4xl p-4 sm:p-8">
+        {roomId ? (
+          <LobbyPlaceholder roomId={roomId} onBack={() => navigate("/")} />
+        ) : (
+          <LandingScreen
+            onCreateMeeting={handleCreateMeeting}
+            onOpenInvite={handleOpenInvite}
+          />
+        )}
       </div>
     </Shell>
   );
 }
 
-const ABOUT = "group-meetings is a free app on FreeAppStore.";
+interface LandingProps {
+  onCreateMeeting: () => void;
+  onOpenInvite: (roomId: string) => void;
+}
 
-// A 20px stroke icon for a nav item. Decorative: the label names the screen.
+function LandingScreen({ onCreateMeeting, onOpenInvite }: LandingProps) {
+  const [inviteInput, setInviteInput] = useState("");
+  const [error, setError] = useState<string | null>(null);
+
+  const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const parsed = extractRoomId(inviteInput);
+    if (!parsed) {
+      setError("Paste a valid invite link or room ID.");
+      return;
+    }
+    setError(null);
+    onOpenInvite(parsed);
+  };
+
+  return (
+    <main className="space-y-6">
+      <PageHeader
+        title="Video meetings"
+        description="Start a quick one-to-one call or open an invite link. No sign-in needed to check your camera and mic."
+      />
+
+      <section className="rounded-lg border border-line bg-panel p-5 space-y-4">
+        <h2 className="text-lg font-semibold text-ink">Start a new meeting</h2>
+        <button
+          type="button"
+          onClick={onCreateMeeting}
+          className="rounded-md bg-accent px-4 py-2.5 text-sm font-semibold text-white hover:bg-accent-hover focus:outline-none focus:ring-2 focus:ring-accent"
+        >
+          New meeting link
+        </button>
+      </section>
+
+      <section className="rounded-lg border border-line bg-panel p-5">
+        <form onSubmit={handleSubmit} className="space-y-3">
+          <label htmlFor="invite-input" className="block text-sm font-medium text-ink">
+            Join with an invite link or code
+          </label>
+          <div className="flex flex-col gap-2 sm:flex-row">
+            <input
+              id="invite-input"
+              type="text"
+              value={inviteInput}
+              onChange={(e) => setInviteInput(e.currentTarget.value)}
+              placeholder="https://.../room/..."
+              className="flex-1 rounded-md border border-line-strong bg-paper px-3 py-2 text-sm text-ink"
+            />
+            <button
+              type="submit"
+              className="rounded-md border border-line-strong bg-paper px-4 py-2 text-sm font-medium text-ink hover:bg-paper-deep"
+            >
+              Open lobby
+            </button>
+          </div>
+          {error ? <p role="alert" className="text-sm text-danger">{error}</p> : null}
+        </form>
+      </section>
+    </main>
+  );
+}
+
+/** Temporary placeholder — we replace this with real LobbyScreen in Step 2. */
+function LobbyPlaceholder({ roomId, onBack }: { roomId: string; onBack: () => void }) {
+  const draft = loadLobbyDraft(roomId);
+  const role: CallRole = draft?.role ?? "guest";
+
+  return (
+    <main className="space-y-4">
+      <PageHeader
+        title="Meeting lobby"
+        description={`Room ${roomId.slice(0, 8)}… (${role})`}
+      />
+      <p className="text-sm text-muted">
+        Step 1 routing works! In Step 2 we’ll add the camera preview, mic meter, and device pickers here.
+      </p>
+      <button
+        type="button"
+        onClick={onBack}
+        className="rounded-md border border-line-strong px-3 py-2 text-sm text-ink"
+      >
+        Back
+      </button>
+    </main>
+  );
+}
+
 function Icon({ d }: { d: string }) {
   return (
     <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
       <path d={d} />
     </svg>
   );
-}
-
-function Home() {
-  return <><PageHeader title={"Welcome to group-meetings"} description="Editable app-owned starter screen." /><ConnectedDraft app={fas} /></>;
-}
-
-function List() {
-  return <PageHeader title="List" description="A sample screen. Replace it with one of your app's screens, or remove it from NAV." />;
-}
-
-function Stats() {
-  return <PageHeader title="Stats" description="A sample screen. Replace it with one of your app's screens, or remove it from NAV." />;
 }

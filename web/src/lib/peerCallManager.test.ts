@@ -425,4 +425,74 @@ describe("PeerCallManager", () => {
     expect(leaveMedia.audio.stop).toHaveBeenCalledTimes(1);
     expect(leaveMedia.video.stop).toHaveBeenCalledTimes(1);
   });
+
+  it("surfaces distinct signaling errors and clears error state when reconnected", async () => {
+    const transport = new MockSignalingTransport();
+    transport.state = "connecting";
+    const pcs: FakePeerConnection[] = [];
+    const host = makeManager(
+      "host",
+      transport,
+      "host-p",
+      "host-s",
+      "Host",
+      makeStream().stream,
+      pcs,
+    );
+
+    host.start();
+    expect(host.getSnapshot().status).toBe("waiting");
+
+    transport.failureKind = "unpublished";
+    transport.setState("error");
+    expect(host.getSnapshot().status).toBe("signaling-error");
+    expect(host.getSnapshot().message).toContain("not registered");
+
+    transport.failureKind = null;
+    transport.setState("open");
+    await flush();
+    expect(host.getSnapshot().status).toBe("waiting");
+    expect(host.getSnapshot().message).toBe("Waiting for someone to join.");
+
+    transport.failureKind = "unauthorized";
+    transport.setState("closed");
+    expect(host.getSnapshot().status).toBe("signaling-error");
+    expect(host.getSnapshot().message).toContain("expired");
+  });
+
+  it("adds recvonly transceivers when joining without camera or microphone", async () => {
+    const hostTransport = new MockSignalingTransport();
+    const guestTransport = new MockSignalingTransport();
+    hostTransport.connect(guestTransport);
+
+    const hostPcs: FakePeerConnection[] = [];
+    const host = makeManager(
+      "host",
+      hostTransport,
+      "host-p",
+      "host-s",
+      "Host",
+      null,
+      hostPcs,
+    );
+    const guest = makeManager(
+      "guest",
+      guestTransport,
+      "guest-p",
+      "guest-s",
+      "Guest",
+      null,
+      [],
+    );
+
+    host.start();
+    guest.start();
+    await flush();
+
+    expect(hostPcs).toHaveLength(1);
+    expect(hostPcs[0].addedTransceivers).toEqual([
+      { kind: "audio", direction: "recvonly" },
+      { kind: "video", direction: "recvonly" },
+    ]);
+  });
 });

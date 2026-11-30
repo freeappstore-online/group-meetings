@@ -1,4 +1,4 @@
-import type { Room, RoomPeer } from "@freeappstore/sdk";
+import type { FreeAppStore, Room, RoomPeer } from "@freeappstore/sdk";
 
 /** FreeAppStore rooms reject messages larger than 4 KiB. */
 export const MAX_SIGNAL_BYTES = 4096;
@@ -14,6 +14,12 @@ const MAX_REASSEMBLED_BYTES = 256 * 1024;
 const CHUNK_TTL_MS = 8000;
 
 export type SignalingConnectionState = "connecting" | "open" | "closed" | "error";
+
+export type SignalingFailureKind =
+  | "unpublished"
+  | "denied"
+  | "unauthorized"
+  | "disconnected";
 
 export type SignalType =
   | "hello"
@@ -53,6 +59,19 @@ export interface SignalingTransport {
   onState(listener: (state: SignalingConnectionState) => void): () => void;
   close(): void;
   readonly state: SignalingConnectionState;
+  readonly failureKind?: SignalingFailureKind | null;
+}
+
+export function isLoopbackHost(
+  hostname = typeof window !== "undefined" ? window.location.hostname : "",
+): boolean {
+  const lower = hostname.toLowerCase();
+  return (
+    lower === "localhost" ||
+    lower === "127.0.0.1" ||
+    lower === "[::1]" ||
+    lower === "::1"
+  );
 }
 
 const encoder = new TextEncoder();
@@ -328,6 +347,24 @@ export class FasRoomTransport implements SignalingTransport {
     return this.currentState;
   }
 
+  get failureKind(): SignalingFailureKind | null {
+    if (this.currentState === "open" || this.currentState === "connecting") {
+      return null;
+    }
+    if (this.room.denied) return "denied";
+    if (this.currentState === "error" && !this.room.isReconnecting) {
+      return "unpublished";
+    }
+    if (
+      this.currentState === "closed" &&
+      !this.closed &&
+      !this.room.isReconnecting
+    ) {
+      return "unauthorized";
+    }
+    return "disconnected";
+  }
+
   send(envelope: SignalEnvelope): void {
     if (this.closed) return;
     for (const frame of encodeSignal(envelope, this.maxBytes)) {
@@ -362,4 +399,359 @@ export class FasRoomTransport implements SignalingTransport {
     this.stateListeners.clear();
     this.room.close();
   }
+}
+
+export interface LocalDevRoomOptions {
+  clientId?: string;
+  maxBytes?: number;
+  relayPath?: string;
+  disableEventSource?: boolean;
+  disableBroadcastChannel?: boolean;
+}
+
+/**
+ * Localhost-only signaling transport used when `group-meetings` has not been
+ * published on FreeAppStore yet. Uses Vite's dev-server SSE/POST relay when
+ * running under `vite dev` (works across browsers and private windows), and
+ * falls back to `BroadcastChannel` for same-browser tabs under `vite preview`.
+ */
+export class LocalDevRoomTransport implements SignalingTransport {
+  private readonly roomId: string;
+  private readonly clientId: string;
+  private readonly maxBytes: number;
+  private readonly relayPath: string;
+  private readonly disableBroadcastChannel: boolean;
+  private readonly decoder = new SignalDecoder();
+  private readonly envelopeListeners = new Set<(envelope: SignalEnvelope) => void>();
+  private readonly peerListeners = new Set<(peers: RoomPeer[]) => void>();
+  private readonly stateListeners = new Set<(state: SignalingConnectionState) => void>();
+
+  private currentState: SignalingConnectionState = "connecting";
+  private mode: "sse" | "broadcast" | null = null;
+  private eventSource: EventSource | null = null;
+  private channel: BroadcastChannel | null = null;
+  private sendQueue: Promise<void> = Promise.resolve();
+  private closed = false;
+
+  constructor(roomId: string, options: LocalDevRoomOptions = {}) {
+    this.roomId = roomId;
+    this.clientId = options.clientId ?? randomId();
+    this.maxBytes = options.maxBytes ?? MAX_SIGNAL_BYTES;
+    this.relayPath = options.relayPath ?? "/__local-rooms";
+    this.disableBroadcastChannel = options.disableBroadcastChannel ?? false;
+
+    if (!options.disableEventSource && typeof EventSource !== "undefined") {
+      this.startEventSource();
+    } else {
+      this.startBroadcastChannel();
+    }
+  }
+
+  get state(): SignalingConnectionState {
+    return this.currentState;
+  }
+
+  get failureKind(): SignalingFailureKind | null {
+    return this.currentState === "error" ? "disconnected" : null;
+  }
+
+  send(envelope: SignalEnvelope): void {
+    if (this.closed || this.currentState !== "open") return;
+    const frames = encodeSignal(envelope, this.maxBytes);
+    if (this.mode === "sse") {
+      for (const frame of frames) {
+        this.sendQueue = this.sendQueue
+          .then(() => this.postFrame(frame))
+          .catch(() => {});
+      }
+      return;
+    }
+    if (this.mode === "broadcast" && this.channel) {
+      for (const frame of frames) {
+        this.channel.postMessage(frame);
+      }
+    }
+  }
+
+  onEnvelope(listener: (envelope: SignalEnvelope) => void): () => void {
+    this.envelopeListeners.add(listener);
+    return () => this.envelopeListeners.delete(listener);
+  }
+
+  onPeers(listener: (peers: RoomPeer[]) => void): () => void {
+    this.peerListeners.add(listener);
+    listener([]);
+    return () => this.peerListeners.delete(listener);
+  }
+
+  onState(listener: (state: SignalingConnectionState) => void): () => void {
+    this.stateListeners.add(listener);
+    listener(this.currentState);
+    return () => this.stateListeners.delete(listener);
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.decoder.clear();
+    this.eventSource?.close();
+    this.eventSource = null;
+    this.channel?.close();
+    this.channel = null;
+    this.setState("closed");
+    this.envelopeListeners.clear();
+    this.peerListeners.clear();
+    this.stateListeners.clear();
+  }
+
+  private startEventSource(): void {
+    const query = new URLSearchParams({
+      room: this.roomId,
+      client: this.clientId,
+    });
+    const es = new EventSource(`${this.relayPath}?${query.toString()}`);
+    this.eventSource = es;
+    let openedOnce = false;
+
+    es.onopen = () => {
+      if (this.closed || this.eventSource !== es) return;
+      openedOnce = true;
+      this.mode = "sse";
+      this.setState("open");
+    };
+
+    es.onmessage = (event) => {
+      if (this.closed || this.eventSource !== es) return;
+      let frame: unknown;
+      try {
+        frame = JSON.parse(String(event.data));
+      } catch {
+        return;
+      }
+      this.deliverRaw(frame);
+    };
+
+    es.onerror = () => {
+      if (this.closed || this.eventSource !== es) return;
+      if (!openedOnce) {
+        // Static servers / `vite preview` don't serve `/__local-rooms`.
+        es.close();
+        this.eventSource = null;
+        this.startBroadcastChannel();
+        return;
+      }
+      if (es.readyState === EventSource.CLOSED) {
+        this.setState("error");
+      }
+    };
+  }
+
+  private startBroadcastChannel(): void {
+    if (this.closed) return;
+    if (this.disableBroadcastChannel || typeof BroadcastChannel === "undefined") {
+      this.setState("error");
+      return;
+    }
+
+    const channel = new BroadcastChannel(`group-meetings:local-room:${this.roomId}`);
+    this.channel = channel;
+    channel.onmessage = (event) => {
+      if (this.closed || this.channel !== channel) return;
+      this.deliverRaw(event.data);
+    };
+    this.mode = "broadcast";
+    this.setState("open");
+  }
+
+  private async postFrame(frame: string): Promise<void> {
+    const query = new URLSearchParams({
+      room: this.roomId,
+      client: this.clientId,
+    });
+    const res = await fetch(`${this.relayPath}?${query.toString()}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ frame }),
+      keepalive: true,
+    });
+    if (!res.ok && !this.closed) {
+      this.setState("error");
+    }
+  }
+
+  private deliverRaw(raw: unknown): void {
+    for (const envelope of this.decoder.push(raw)) {
+      for (const listener of this.envelopeListeners) listener(envelope);
+    }
+  }
+
+  private setState(state: SignalingConnectionState): void {
+    if (this.currentState === state) return;
+    this.currentState = state;
+    for (const listener of this.stateListeners) listener(state);
+  }
+}
+
+export interface FallbackSignalingOptions {
+  primary: SignalingTransport;
+  createFallback: () => SignalingTransport;
+  shouldFallback?: (
+    primary: SignalingTransport,
+    state: SignalingConnectionState,
+  ) => boolean;
+  onFallback?: () => void;
+}
+
+/**
+ * Starts on `primary` (`fas.rooms`) and switches to `createFallback` if
+ * `primary` fails before ever opening and `shouldFallback` returns true.
+ */
+export class FallbackSignalingTransport implements SignalingTransport {
+  private active: SignalingTransport;
+  private readonly createFallback: () => SignalingTransport;
+  private readonly shouldFallback: (
+    primary: SignalingTransport,
+    state: SignalingConnectionState,
+  ) => boolean;
+  private readonly onFallback?: () => void;
+
+  private readonly envelopeListeners = new Set<(envelope: SignalEnvelope) => void>();
+  private readonly peerListeners = new Set<(peers: RoomPeer[]) => void>();
+  private readonly stateListeners = new Set<(state: SignalingConnectionState) => void>();
+  private activeUnsubscribes: Array<() => void> = [];
+  private usingFallback = false;
+  private everOpened = false;
+  private currentState: SignalingConnectionState;
+  private currentPeers: RoomPeer[] = [];
+  private closed = false;
+
+  constructor(options: FallbackSignalingOptions) {
+    this.active = options.primary;
+    this.createFallback = options.createFallback;
+    this.shouldFallback =
+      options.shouldFallback ??
+      ((transport, state) =>
+        state === "error" && transport.failureKind === "unpublished");
+    this.onFallback = options.onFallback;
+    this.currentState = this.active.state;
+    if (this.currentState === "open") this.everOpened = true;
+    this.attach(this.active, false);
+  }
+
+  get state(): SignalingConnectionState {
+    return this.currentState;
+  }
+
+  get failureKind(): SignalingFailureKind | null {
+    return this.active.failureKind ?? null;
+  }
+
+  send(envelope: SignalEnvelope): void {
+    if (this.closed) return;
+    this.active.send(envelope);
+  }
+
+  onEnvelope(listener: (envelope: SignalEnvelope) => void): () => void {
+    this.envelopeListeners.add(listener);
+    return () => this.envelopeListeners.delete(listener);
+  }
+
+  onPeers(listener: (peers: RoomPeer[]) => void): () => void {
+    this.peerListeners.add(listener);
+    listener(this.currentPeers);
+    return () => this.peerListeners.delete(listener);
+  }
+
+  onState(listener: (state: SignalingConnectionState) => void): () => void {
+    this.stateListeners.add(listener);
+    listener(this.currentState);
+    return () => this.stateListeners.delete(listener);
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.detachActive();
+    this.active.close();
+    this.currentState = "closed";
+    this.envelopeListeners.clear();
+    this.peerListeners.clear();
+    this.stateListeners.clear();
+  }
+
+  private detachActive(): void {
+    for (const unsubscribe of this.activeUnsubscribes.splice(0)) unsubscribe();
+  }
+
+  private attach(transport: SignalingTransport, emitInitialState: boolean): void {
+    this.detachActive();
+    let seenFirstState = false;
+    this.activeUnsubscribes.push(
+      transport.onEnvelope((envelope) => {
+        if (this.closed || this.active !== transport) return;
+        for (const listener of this.envelopeListeners) listener(envelope);
+      }),
+      transport.onPeers((peers) => {
+        if (this.closed || this.active !== transport) return;
+        this.currentPeers = peers;
+        for (const listener of this.peerListeners) listener(peers);
+      }),
+      transport.onState((state) => {
+        if (this.closed || this.active !== transport) return;
+        const isInitial = !seenFirstState;
+        seenFirstState = true;
+
+        if (!this.usingFallback) {
+          if (state === "open") {
+            this.everOpened = true;
+          } else if (!this.everOpened && this.shouldFallback(transport, state)) {
+            this.switchToFallback();
+            return;
+          }
+        }
+
+        if (isInitial && !emitInitialState && state === this.currentState) return;
+        if (this.currentState === state) return;
+        this.currentState = state;
+        for (const listener of this.stateListeners) listener(state);
+      }),
+    );
+  }
+
+  private switchToFallback(): void {
+    if (this.closed || this.usingFallback) return;
+    this.usingFallback = true;
+    const failedPrimary = this.active;
+    this.detachActive();
+    failedPrimary.close();
+
+    const fallback = this.createFallback();
+    this.active = fallback;
+    this.onFallback?.();
+    this.attach(fallback, true);
+  }
+}
+
+export interface RoomSignalingOptions {
+  onLocalFallback?: () => void;
+}
+
+/**
+ * Joins a FreeAppStore signaling room. On localhost only, falls back to a
+ * local dev relay when FreeAppStore rejects the room ticket because the app
+ * has not been published yet (404 `unknown app`).
+ */
+export function createRoomSignalingTransport(
+  app: FreeAppStore,
+  roomId: string,
+  options: RoomSignalingOptions = {},
+): SignalingTransport {
+  const primary = new FasRoomTransport(app.rooms.join(roomId));
+  if (!isLoopbackHost()) return primary;
+
+  return new FallbackSignalingTransport({
+    primary,
+    createFallback: () => new LocalDevRoomTransport(roomId),
+    onFallback: options.onLocalFallback,
+  });
 }

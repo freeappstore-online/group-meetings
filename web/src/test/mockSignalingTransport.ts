@@ -2,6 +2,7 @@ import type { RoomPeer } from "@freeappstore/sdk";
 import type {
   SignalEnvelope,
   SignalingConnectionState,
+  SignalingFailureKind,
   SignalingTransport,
 } from "../lib/signaling";
 
@@ -12,6 +13,7 @@ import type {
 export class MockSignalingTransport implements SignalingTransport {
   readonly sent: SignalEnvelope[] = [];
   state: SignalingConnectionState = "open";
+  failureKind: SignalingFailureKind | null = null;
   closed = false;
   private readonly peers = new Set<MockSignalingTransport>();
   private readonly envelopeListeners = new Set<(envelope: SignalEnvelope) => void>();

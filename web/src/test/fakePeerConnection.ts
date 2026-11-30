@@ -12,6 +12,7 @@ export class FakePeerConnection {
   rollbackCount = 0;
   iceRestarted = false;
   addedTracks: MediaStreamTrack[] = [];
+  addedTransceivers: Array<{ kind: string; direction: string }> = [];
   addedCandidates: RTCIceCandidateInit[] = [];
 
   onicecandidate: ((event: { candidate: RTCIceCandidate | null }) => void) | null = null;
@@ -70,6 +71,17 @@ export class FakePeerConnection {
   addTrack(track: MediaStreamTrack): RTCRtpSender {
     this.addedTracks.push(track);
     return { track } as RTCRtpSender;
+  }
+
+  addTransceiver(
+    kind: string,
+    init?: RTCRtpTransceiverInit,
+  ): RTCRtpTransceiver {
+    this.addedTransceivers.push({
+      kind,
+      direction: init?.direction ?? "sendrecv",
+    });
+    return {} as RTCRtpTransceiver;
   }
 
   getSenders(): RTCRtpSender[] {

@@ -3,7 +3,7 @@ import { pwa } from "../fas-capabilities/pwa";
 import { Icon, type IconName } from "./icons";
 import { fas } from "../lib/fas";
 import { buildInviteUrl, createRoomId, type CallRole } from "../lib/invite";
-import { FasRoomTransport } from "../lib/signaling";
+import { createRoomSignalingTransport } from "../lib/signaling";
 import {
   type CallSnapshot,
   type CallStatus,
@@ -136,11 +136,13 @@ export function CallStage({
   const [needsTap, setNeedsTap] = useState(false);
   const [copyState, setCopyState] = useState<"idle" | "copied" | "error">("idle");
   const [peerLeftDismissed, setPeerLeftDismissed] = useState(false);
+  const [usingLocalRelay, setUsingLocalRelay] = useState(false);
   const managerRef = useRef<PeerCallManager | null>(null);
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
   const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
 
   useEffect(() => {
+    setUsingLocalRelay(false);
     const manager = createManager();
     if (!manager) {
       setSnapshot({
@@ -164,7 +166,9 @@ export function CallStage({
 
     function createManager(): PeerCallManager | null {
       try {
-        const transport = new FasRoomTransport(fas.rooms.join(roomId));
+        const transport = createRoomSignalingTransport(fas, roomId, {
+          onLocalFallback: () => setUsingLocalRelay(true),
+        });
         return new PeerCallManager({
           transport,
           role,
@@ -437,7 +441,11 @@ export function CallStage({
               ? `Connected with ${snapshot.remoteName ?? "the other person"}`
               : "Media travels directly between participants; the room carries setup messages only."}
           </p>
-          <p>Two people per meeting · STUN only</p>
+          <p>
+            {usingLocalRelay
+              ? "Local dev relay · Two people per meeting · STUN only"
+              : "Two people per meeting · STUN only"}
+          </p>
         </div>
 
         <div className="mt-3 rounded-2xl border border-white/10 bg-neutral-900/85 p-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] shadow-lg backdrop-blur">

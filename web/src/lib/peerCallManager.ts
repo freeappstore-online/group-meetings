@@ -360,13 +360,37 @@ export class PeerCallManager {
       if (this.snapshot.status !== "room-full" && this.snapshot.status !== "ended") {
         this.update({
           status: "signaling-error",
-          message: "The meeting connection dropped. Leave and try again.",
+          message: this.transportErrorMessage(),
         });
       }
       return;
     }
 
+    if (
+      state === "closed" &&
+      this.transport.failureKind === "unauthorized" &&
+      this.snapshot.status !== "room-full" &&
+      this.snapshot.status !== "ended"
+    ) {
+      this.update({
+        status: "signaling-error",
+        message: this.transportErrorMessage(),
+      });
+      return;
+    }
+
     if (state === "open" && !wasOpen) {
+      if (this.snapshot.status === "signaling-error") {
+        if (this.remote?.pc?.connectionState === "connected") {
+          this.update({ status: "connected", message: null });
+        } else if (this.remote) {
+          this.update({ status: "connecting", message: null });
+        } else if (this.role === "host") {
+          this.update({ status: "waiting", message: "Waiting for someone to join." });
+        } else {
+          this.update({ status: "connecting", message: "Asking to join…" });
+        }
+      }
       // Re-run the handshake after the room reconnects. The room service
       // reconnects on its own; this tells the other side we are still here.
       this.sendHello();
@@ -378,6 +402,19 @@ export class PeerCallManager {
         // still connecting. Send it again as soon as the room opens.
         this.sendJoinRequest();
       }
+    }
+  }
+
+  private transportErrorMessage(): string {
+    switch (this.transport.failureKind) {
+      case "unpublished":
+        return "This app is not registered on FreeAppStore yet. Publish the app or test it on localhost.";
+      case "denied":
+        return "You do not have permission to join this private meeting room.";
+      case "unauthorized":
+        return "Your sign-in session expired. Leave and sign in again.";
+      default:
+        return "The meeting connection dropped. Leave and try again.";
     }
   }
 
@@ -732,11 +769,22 @@ export class PeerCallManager {
       void this.negotiate(peer);
     };
 
-    for (const track of this.localStream?.getTracks() ?? []) {
+    const tracks = this.localStream?.getTracks() ?? [];
+    for (const track of tracks) {
       try {
         pc.addTrack(track, this.localStream as MediaStream);
       } catch {
         // A stopped track cannot be added; the call can continue without it.
+      }
+    }
+    // Ensure at least recvonly audio/video m-lines exist so listen-only calls
+    // still gather ICE candidates and complete WebRTC negotiation.
+    if (typeof pc.addTransceiver === "function") {
+      if (!tracks.some((track) => track.kind === "audio")) {
+        pc.addTransceiver("audio", { direction: "recvonly" });
+      }
+      if (!tracks.some((track) => track.kind === "video")) {
+        pc.addTransceiver("video", { direction: "recvonly" });
       }
     }
 

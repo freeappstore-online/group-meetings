@@ -1,12 +1,14 @@
-import { type FormEvent, useEffect, useRef, useState } from "react";
-import { initApp, type User } from "@freeappstore/sdk";
+import { type FormEvent, useEffect, useState } from "react";
+import { type User } from "@freeappstore/sdk";
 import { type NavItem, Shell } from "@freeappstore/sdk/ui";
+import { CallStage } from "./components/CallStage";
 import { Icon } from "./components/icons";
 import {
   type LobbyJoinPayload,
   type SignInProvider,
   LobbyScreen,
 } from "./components/LobbyScreen";
+import { fas } from "./lib/fas";
 import {
   type CallRole,
   createRoomId,
@@ -16,8 +18,9 @@ import {
   saveLobbyDraft,
 } from "./lib/invite";
 
-// Single shared SDK instance for the whole app (used by Shell, Auth, and Rooms).
-export const fas = initApp({ appId: "group-meetings" });
+// Keep the historical App export for tests and integrations that share the
+// single SDK instance with the rest of the app.
+export { fas };
 
 const NAV: NavItem[] = [
   {
@@ -30,16 +33,14 @@ const NAV: NavItem[] = [
 
 const ABOUT = "One-to-one browser video meetings on FreeAppStore.";
 
-interface JoinedPreview {
+interface JoinedCall {
   displayName: string;
   stream: MediaStream | null;
-  muted: boolean;
-  cameraOff: boolean;
 }
 
 export default function App() {
   const [path, setPath] = useState<string>(() => window.location.pathname);
-  const [joined, setJoined] = useState<JoinedPreview | null>(null);
+  const [joined, setJoined] = useState<JoinedCall | null>(null);
   const [user, setUser] = useState<User | null>(fas.auth.user);
 
   useEffect(() => {
@@ -61,6 +62,15 @@ export default function App() {
     window.addEventListener("popstate", sync);
     return () => window.removeEventListener("popstate", sync);
   }, []);
+
+  useEffect(() => {
+    // Browser back/forward or any other path change can unmount the call
+    // without going through navigate(). Stop the camera and mic whenever the
+    // joined call goes away.
+    return () => {
+      joined?.stream?.getTracks().forEach((track) => track.stop());
+    };
+  }, [joined]);
 
   const stopJoinedStream = () => {
     joined?.stream?.getTracks().forEach((track) => track.stop());
@@ -105,8 +115,6 @@ export default function App() {
     setJoined({
       displayName: payload.displayName,
       stream: payload.stream,
-      muted: true,
-      cameraOff: true,
     });
   };
 
@@ -122,16 +130,12 @@ export default function App() {
     <Shell app={fas} appName="group-meetings" nav={NAV} onNavigate={navigate} about={ABOUT}>
       {roomId ? (
         joined ? (
-          <CallPreview
+          <CallStage
             roomId={roomId}
+            role={role}
             displayName={joined.displayName}
             stream={joined.stream}
-            muted={joined.muted}
-            cameraOff={joined.cameraOff}
-            onLeave={() => {
-              stopJoinedStream();
-              navigate("/");
-            }}
+            onLeave={() => navigate("/")}
           />
         ) : (
           <LobbyScreen
@@ -276,90 +280,6 @@ function LandingScreen({ onCreateMeeting, onOpenInvite }: LandingProps) {
           ) : null}
         </form>
       </section>
-    </main>
-  );
-}
-
-/** Temporary call surface until the WebRTC call stage lands. */
-function CallPreview({
-  roomId,
-  displayName,
-  stream,
-  muted,
-  cameraOff,
-  onLeave,
-}: {
-  roomId: string;
-  displayName: string;
-  stream: MediaStream | null;
-  muted: boolean;
-  cameraOff: boolean;
-  onLeave: () => void;
-}) {
-  const videoRef = useRef<HTMLVideoElement | null>(null);
-
-  useEffect(() => {
-    if (videoRef.current) videoRef.current.srcObject = stream;
-  }, [stream]);
-
-  useEffect(
-    () => () => {
-      stream?.getTracks().forEach((track) => track.stop());
-    },
-    [stream],
-  );
-
-  return (
-    <main className="mx-auto w-full max-w-5xl px-4 py-6 sm:px-6">
-      <div className="relative overflow-hidden rounded-2xl border border-neutral-800 bg-neutral-950 p-4 text-white shadow-lg">
-        <div className="flex items-center justify-between gap-3">
-          <div>
-            <h1 className="text-lg font-semibold">Meeting lobby preview</h1>
-            <p className="text-xs text-neutral-400">
-              Room {roomId.slice(0, 12)} · {displayName}
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-            <span className="rounded-full bg-white/10 px-2.5 py-1 font-medium text-neutral-200">
-              {muted ? "Muted" : "Mic on"}
-            </span>
-            <span className="rounded-full bg-white/10 px-2.5 py-1 font-medium text-neutral-200">
-              {cameraOff ? "Camera off" : "Camera on"}
-            </span>
-          </div>
-        </div>
-        <div className="mt-4 grid gap-3 sm:grid-cols-2">
-          <div className="relative aspect-video overflow-hidden rounded-xl bg-neutral-900">
-            {cameraOff || !stream ? (
-              <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-neutral-400">
-                <span className="flex h-14 w-14 items-center justify-center rounded-full bg-white/10 text-lg font-semibold text-white">
-                  {displayName.slice(0, 1).toUpperCase()}
-                </span>
-                <span className="text-sm">Camera is off</span>
-              </div>
-            ) : (
-              <video
-                ref={videoRef}
-                autoPlay
-                muted
-                playsInline
-                className="h-full w-full object-cover [transform:scaleX(-1)]"
-              />
-            )}
-          </div>
-          <div className="flex aspect-video items-center justify-center rounded-xl border border-dashed border-neutral-700 text-sm text-neutral-400">
-            The other person will appear here
-          </div>
-        </div>
-        <button
-          type="button"
-          onClick={onLeave}
-          className="mt-4 inline-flex items-center gap-2 rounded-md bg-red-500 px-4 py-2.5 text-sm font-semibold text-white hover:bg-red-600 focus:outline-none focus:ring-2 focus:ring-red-300"
-        >
-          <Icon name="phone-off" size={18} />
-          Leave
-        </button>
-      </div>
     </main>
   );
 }

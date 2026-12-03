@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ConnectionLogger } from "./debugLog";
 import type { CallRole } from "./invite";
 import { PeerCallManager } from "./peerCallManager";
 import type { SignalEnvelope, SignalType } from "./signaling";
@@ -21,12 +22,14 @@ interface FakeStream {
 
 function makeStream(audioEnabled = true, videoEnabled = true): FakeStream {
   const audio = {
+    id: `audio-${Math.random().toString(16).slice(2)}`,
     kind: "audio",
     enabled: audioEnabled,
     readyState: "live",
     stop: vi.fn(),
   } as unknown as MediaStreamTrack;
   const video = {
+    id: `video-${Math.random().toString(16).slice(2)}`,
     kind: "video",
     enabled: videoEnabled,
     readyState: "live",
@@ -48,6 +51,8 @@ function makeManager(
   displayName: string,
   stream: MediaStream | null,
   pcs: FakePeerConnection[],
+  logger?: ConnectionLogger,
+  overrides: Partial<ConstructorParameters<typeof PeerCallManager>[0]> = {},
 ): PeerCallManager {
   const manager = new PeerCallManager({
     transport,
@@ -56,15 +61,17 @@ function makeManager(
     sessionId,
     displayName,
     localStream: stream,
+    logger,
     now: nextTime,
-    joinRetryMs: 5000,
+    helloRetryMs: 5000,
     readyRetryMs: 5000,
-    joinTimeoutMs: 30000,
+    iceRestartDelayMs: 50,
     createPeerConnection: () => {
       const pc = new FakePeerConnection();
       pcs.push(pc);
       return pc as unknown as RTCPeerConnection;
     },
+    ...overrides,
   });
   managers.push(manager);
   return manager;
@@ -87,26 +94,28 @@ afterEach(() => {
 });
 
 describe("PeerCallManager", () => {
-  it("connects a host and guest through targeted signaling", async () => {
+  it("connects two peers through symmetric mesh signaling", async () => {
     const hostTransport = new MockSignalingTransport();
     const guestTransport = new MockSignalingTransport();
     hostTransport.connect(guestTransport);
 
     const hostPcs: FakePeerConnection[] = [];
     const guestPcs: FakePeerConnection[] = [];
+    const logger = new ConnectionLogger(100, false);
     const host = makeManager(
       "host",
       hostTransport,
-      "host-p",
+      "a-host",
       "host-s",
       "Host",
       makeStream().stream,
       hostPcs,
+      logger,
     );
     const guest = makeManager(
       "guest",
       guestTransport,
-      "guest-p",
+      "b-guest",
       "guest-s",
       "Guest",
       makeStream().stream,
@@ -119,6 +128,8 @@ describe("PeerCallManager", () => {
 
     expect(hostPcs).toHaveLength(1);
     expect(guestPcs).toHaveLength(1);
+    expect(host.getSnapshot().participants).toHaveLength(1);
+    expect(guest.getSnapshot().participants).toHaveLength(1);
     expect(host.getSnapshot().remoteName).toBe("Guest");
     expect(guest.getSnapshot().remoteName).toBe("Host");
     expect(host.getSnapshot().status).toBe("connecting");
@@ -129,65 +140,141 @@ describe("PeerCallManager", () => {
     expect(allSent.some((message) => message.type === "answer")).toBe(true);
     expect(hostPcs[0].addedTracks).toHaveLength(2);
     expect(guestPcs[0].addedTracks).toHaveLength(2);
+    expect(logger.getEntries().some((entry) => entry.scope === "webrtc")).toBe(true);
+    expect(logger.getEntries().some((entry) => entry.scope === "mesh")).toBe(true);
   });
 
-  it("rejects a third tab with room-full and answers repeated join requests", async () => {
+  it("connects 3 participants in a full mesh and rejects a 4th with room-full", async () => {
+    const tA = new MockSignalingTransport();
+    const tB = new MockSignalingTransport();
+    const tC = new MockSignalingTransport();
+    const tD = new MockSignalingTransport();
+    tA.connect(tB, tC, tD);
+    tB.connect(tC, tD);
+    tC.connect(tD);
+
+    const pcsA: FakePeerConnection[] = [];
+    const pcsB: FakePeerConnection[] = [];
+    const pcsC: FakePeerConnection[] = [];
+    const pcsD: FakePeerConnection[] = [];
+
+    const a = makeManager("host", tA, "p-1", "s-1", "Alice", makeStream().stream, pcsA);
+    const b = makeManager("guest", tB, "p-2", "s-2", "Bob", makeStream().stream, pcsB);
+    const c = makeManager("guest", tC, "p-3", "s-3", "Cara", makeStream().stream, pcsC);
+    const d = makeManager("guest", tD, "p-4", "s-4", "Dan", makeStream().stream, pcsD);
+
+    a.start();
+    b.start();
+    c.start();
+    await flush();
+
+    expect(pcsA).toHaveLength(2);
+    expect(pcsB).toHaveLength(2);
+    expect(pcsC).toHaveLength(2);
+    expect(a.getSnapshot().participants.map((p) => p.displayName).sort()).toEqual([
+      "Bob",
+      "Cara",
+    ]);
+    expect(b.getSnapshot().participants.map((p) => p.displayName).sort()).toEqual([
+      "Alice",
+      "Cara",
+    ]);
+    expect(c.getSnapshot().participants.map((p) => p.displayName).sort()).toEqual([
+      "Alice",
+      "Bob",
+    ]);
+
+    pcsA.forEach((pc) => pc.simulateConnected());
+    expect(a.getSnapshot().status).toBe("connected");
+
+    d.start();
+    await flush();
+
+    expect(d.getSnapshot().status).toBe("room-full");
+    expect(d.getSnapshot().message).toContain("3 people");
+    expect(pcsD).toHaveLength(0);
+    expect(a.getSnapshot().participants).toHaveLength(2);
+    expect(tA.sentOfType("join-rejected")).toHaveLength(1);
+    expect(tA.sentOfType("join-rejected")[0].to).toBe("p-4");
+  });
+
+  it("allows a peer to reload with the same participantId without triggering room-full", async () => {
+    const tA = new MockSignalingTransport();
+    const tB = new MockSignalingTransport();
+    const tC = new MockSignalingTransport();
+    tA.connect(tB, tC);
+    tB.connect(tC);
+
+    const pcsA: FakePeerConnection[] = [];
+    const a = makeManager("host", tA, "p-1", "s-1", "Alice", makeStream().stream, pcsA);
+    const b = makeManager("guest", tB, "p-2", "s-2", "Bob", makeStream().stream, []);
+    const c = makeManager("guest", tC, "p-3", "s-3", "Cara", makeStream().stream, []);
+
+    a.start();
+    b.start();
+    c.start();
+    await flush();
+    expect(pcsA).toHaveLength(2);
+
+    // Bob reloads the tab: same participantId ("p-2"), new sessionId ("s-2-reloaded")
+    b.dispose();
+    const tBReloaded = new MockSignalingTransport();
+    tA.connect(tBReloaded);
+    tC.connect(tBReloaded);
+    const bReloaded = makeManager(
+      "guest",
+      tBReloaded,
+      "p-2",
+      "s-2-reloaded",
+      "Bob",
+      makeStream().stream,
+      [],
+    );
+    bReloaded.start();
+    await flush();
+
+    expect(bReloaded.getSnapshot().status).not.toBe("room-full");
+    expect(pcsA).toHaveLength(3);
+    expect(pcsA[0].closed).toBe(true);
+    expect(a.getSnapshot().participants).toHaveLength(2);
+  });
+
+  it("connects when a guest arrives before the host without timing out", async () => {
     const hostTransport = new MockSignalingTransport();
-    const guestOneTransport = new MockSignalingTransport();
-    const guestTwoTransport = new MockSignalingTransport();
-    hostTransport.connect(guestOneTransport, guestTwoTransport);
+    const guestTransport = new MockSignalingTransport();
+    hostTransport.connect(guestTransport);
 
     const hostPcs: FakePeerConnection[] = [];
+    const guestPcs: FakePeerConnection[] = [];
+
+    const guest = makeManager(
+      "guest",
+      guestTransport,
+      "b-guest",
+      "guest-s",
+      "Guest",
+      makeStream().stream,
+      guestPcs,
+    );
+    guest.start();
+    await flush();
+    expect(guest.getSnapshot().status).toBe("waiting");
+
     const host = makeManager(
       "host",
       hostTransport,
-      "host-p",
+      "a-host",
       "host-s",
       "Host",
       makeStream().stream,
       hostPcs,
     );
-    const guestOne = makeManager(
-      "guest",
-      guestOneTransport,
-      "guest-1",
-      "guest-1-s",
-      "Guest One",
-      makeStream().stream,
-      [],
-    );
-    const guestTwo = makeManager(
-      "guest",
-      guestTwoTransport,
-      "guest-2",
-      "guest-2-s",
-      "Guest Two",
-      makeStream().stream,
-      [],
-    );
-
     host.start();
-    guestOne.start();
-    await flush();
-    guestTwo.start();
     await flush();
 
-    expect(guestTwo.getSnapshot().status).toBe("room-full");
-    const rejected = hostTransport.sentOfType("join-rejected");
-    expect(rejected).toHaveLength(1);
-    expect(rejected[0].to).toBe("guest-2");
-
-    const acceptedBefore = hostTransport.sentOfType("join-accepted").length;
-    guestOneTransport.send(
-      envelope("join-request", "guest-1", "guest-1-s", "host", {
-        displayName: "Guest One",
-      }),
-    );
-    expect(hostTransport.sentOfType("join-accepted")).toHaveLength(
-      acceptedBefore + 1,
-    );
     expect(hostPcs).toHaveLength(1);
-    expect(guestOne.getSnapshot().status).toBe("connecting");
+    expect(guestPcs).toHaveLength(1);
+    expect(guest.getSnapshot().remoteName).toBe("Host");
   });
 
   it("buffers ICE candidates that arrive before the remote description", async () => {
@@ -196,7 +283,7 @@ describe("PeerCallManager", () => {
     const guest = makeManager(
       "guest",
       transport,
-      "guest-p",
+      "b-guest",
       "guest-s",
       "Guest",
       makeStream().stream,
@@ -205,14 +292,15 @@ describe("PeerCallManager", () => {
 
     guest.start();
     transport.receive(
-      envelope("join-accepted", "host-p", "host-s", "guest-p", {
+      envelope("hello", "a-host", "host-s", "all", {
         displayName: "Host",
+        role: "host",
       }),
     );
     expect(guestPcs).toHaveLength(1);
 
     transport.receive(
-      envelope("ice", "host-p", "host-s", "guest-p", {
+      envelope("ice", "a-host", "host-s", "b-guest", {
         candidate: "early-candidate",
         sdpMid: "0",
         sdpMLineIndex: 0,
@@ -222,7 +310,7 @@ describe("PeerCallManager", () => {
     expect(guestPcs[0].addedCandidates).toHaveLength(0);
 
     transport.receive(
-      envelope("offer", "host-p", "host-s", "guest-p", {
+      envelope("offer", "a-host", "host-s", "b-guest", {
         type: "offer",
         sdp: "remote-offer",
       }),
@@ -235,87 +323,89 @@ describe("PeerCallManager", () => {
     expect(transport.sentTypes()).toContain("answer");
   });
 
-  it("rolls back as the polite host when offers collide", async () => {
+  it("rolls back as the polite peer (lower participantId) when offers collide", async () => {
     const transport = new MockSignalingTransport();
-    const hostPcs: FakePeerConnection[] = [];
-    const host = makeManager(
+    const politePcs: FakePeerConnection[] = [];
+    const polite = makeManager(
       "host",
       transport,
-      "host-p",
-      "host-s",
-      "Host",
+      "a-peer",
+      "s-a",
+      "Alice",
       makeStream().stream,
-      hostPcs,
+      politePcs,
     );
 
-    host.start();
+    polite.start();
     transport.receive(
-      envelope("join-request", "guest-p", "guest-s", "host", {
-        displayName: "Guest",
+      envelope("hello", "b-peer", "s-b", "all", {
+        displayName: "Bob",
+        role: "guest",
       }),
     );
     transport.receive(
-      envelope("ready", "guest-p", "guest-s", "host-p", {
-        displayName: "Guest",
+      envelope("ready", "b-peer", "s-b", "a-peer", {
+        displayName: "Bob",
       }),
     );
     await flush();
 
-    expect(hostPcs).toHaveLength(1);
-    expect(hostPcs[0].signalingState).toBe("have-local-offer");
+    expect(politePcs).toHaveLength(1);
+    expect(politePcs[0].signalingState).toBe("have-local-offer");
 
     transport.receive(
-      envelope("offer", "guest-p", "guest-s", "host-p", {
+      envelope("offer", "b-peer", "s-b", "a-peer", {
         type: "offer",
         sdp: "colliding-offer",
       }),
     );
     await flush();
 
-    expect(hostPcs[0].rollbackCount).toBe(1);
-    expect(hostPcs[0].remoteDescription?.type).toBe("offer");
-    expect(hostPcs[0].remoteDescription?.sdp).toBe("colliding-offer");
+    expect(politePcs[0].rollbackCount).toBe(1);
+    expect(politePcs[0].remoteDescription?.type).toBe("offer");
+    expect(politePcs[0].remoteDescription?.sdp).toBe("colliding-offer");
     expect(transport.sentTypes()).toContain("answer");
   });
 
-  it("ignores a colliding offer as the impolite guest", async () => {
+  it("ignores a colliding offer as the impolite peer (higher participantId)", async () => {
     const transport = new MockSignalingTransport();
-    const guestPcs: FakePeerConnection[] = [];
-    const guest = makeManager(
+    const impolitePcs: FakePeerConnection[] = [];
+    const impolite = makeManager(
       "guest",
       transport,
-      "guest-p",
-      "guest-s",
-      "Guest",
+      "z-peer",
+      "s-z",
+      "Zoe",
       makeStream().stream,
-      guestPcs,
+      impolitePcs,
     );
 
-    guest.start();
+    impolite.start();
     transport.receive(
-      envelope("join-accepted", "host-p", "host-s", "guest-p", {
-        displayName: "Host",
+      envelope("hello", "a-peer", "s-a", "all", {
+        displayName: "Alice",
+        role: "host",
       }),
     );
     transport.receive(
-      envelope("ready", "host-p", "host-s", "guest-p", {
-        displayName: "Host",
+      envelope("ready", "a-peer", "s-a", "z-peer", {
+        displayName: "Alice",
       }),
     );
     await flush();
 
-    expect(guestPcs[0].signalingState).toBe("have-local-offer");
+    expect(impolitePcs[0].signalingState).toBe("have-local-offer");
 
     transport.receive(
-      envelope("offer", "host-p", "host-s", "guest-p", {
+      envelope("offer", "a-peer", "s-a", "z-peer", {
         type: "offer",
         sdp: "host-collision",
       }),
     );
     await flush();
 
-    expect(guestPcs[0].rollbackCount).toBe(0);
-    expect(guestPcs[0].remoteDescription).toBeNull();
+    expect(impolitePcs[0].rollbackCount).toBe(0);
+    expect(impolitePcs[0].remoteDescription).toBeNull();
     expect(transport.sentTypes()).not.toContain("answer");
   });
 
@@ -327,7 +417,7 @@ describe("PeerCallManager", () => {
     const host = makeManager(
       "host",
       hostTransport,
-      "host-p",
+      "a-host",
       "host-s",
       "Host",
       makeStream().stream,
@@ -336,7 +426,7 @@ describe("PeerCallManager", () => {
     const guest = makeManager(
       "guest",
       guestTransport,
-      "guest-p",
+      "b-guest",
       "guest-s",
       "Guest",
       makeStream().stream,
@@ -358,13 +448,99 @@ describe("PeerCallManager", () => {
     expect(hostTransport.sentOfType("ready").length).toBe(readiesBefore + 1);
   });
 
+  it("assembles separate audio and video tracks even when event.streams is empty", async () => {
+    const transport = new MockSignalingTransport();
+    const pcs: FakePeerConnection[] = [];
+    const manager = makeManager(
+      "host",
+      transport,
+      "a-host",
+      "host-s",
+      "Host",
+      makeStream().stream,
+      pcs,
+    );
+
+    const fakeTracks: MediaStreamTrack[] = [];
+    vi.stubGlobal(
+      "MediaStream",
+      class {
+        private readonly tracks: MediaStreamTrack[];
+        constructor(initial: MediaStreamTrack[] = []) {
+          this.tracks = [...initial];
+        }
+        addTrack(track: MediaStreamTrack) {
+          this.tracks.push(track);
+          fakeTracks.push(track);
+        }
+        removeTrack(track: MediaStreamTrack) {
+          const idx = this.tracks.indexOf(track);
+          if (idx >= 0) this.tracks.splice(idx, 1);
+        }
+        getTracks() {
+          return this.tracks;
+        }
+      },
+    );
+
+    manager.start();
+    transport.receive(
+      envelope("hello", "b-guest", "guest-s", "all", {
+        displayName: "Guest",
+        role: "guest",
+      }),
+    );
+
+    const remoteMedia = makeStream();
+    pcs[0].emitTrack(remoteMedia.audio);
+    pcs[0].emitTrack(remoteMedia.video);
+
+    const participant = manager.getSnapshot().participants[0];
+    expect(participant.hasAudio).toBe(true);
+    expect(participant.hasVideo).toBe(true);
+    expect(participant.stream?.getTracks()).toHaveLength(2);
+    vi.unstubAllGlobals();
+  });
+
+  it("attempts restartIce when a peer connection fails", async () => {
+    const transport = new MockSignalingTransport();
+    const pcs: FakePeerConnection[] = [];
+    const logger = new ConnectionLogger(100, false);
+    const manager = makeManager(
+      "host",
+      transport,
+      "a-host",
+      "s-a",
+      "Host",
+      makeStream().stream,
+      pcs,
+      logger,
+    );
+
+    manager.start();
+    transport.receive(
+      envelope("hello", "b-guest", "s-b", "all", { displayName: "Guest" }),
+    );
+    transport.receive(
+      envelope("ready", "b-guest", "s-b", "a-host", { displayName: "Guest" }),
+    );
+    await flush();
+
+    pcs[0].signalingState = "stable";
+    pcs[0].simulateFailed();
+    await flush();
+
+    expect(pcs[0].iceRestarted).toBe(true);
+    expect(logger.getEntries().some((e) => e.message.includes("ICE restart"))).toBe(true);
+  });
+
   it("toggles microphone and camera tracks", () => {
     const transport = new MockSignalingTransport();
     const media = makeStream(false, false);
     const manager = makeManager(
       "host",
       transport,
-      "host-p",
+      "a-host",
       "host-s",
       "Host",
       media.stream,
@@ -389,7 +565,7 @@ describe("PeerCallManager", () => {
     const manager = makeManager(
       "host",
       transport,
-      "host-p",
+      "a-host",
       "host-s",
       "Host",
       media.stream,
@@ -409,7 +585,7 @@ describe("PeerCallManager", () => {
     const leaveManager = makeManager(
       "host",
       leaveTransport,
-      "host-2",
+      "a-host-2",
       "host-2-s",
       "Host",
       leaveMedia.stream,
@@ -433,7 +609,7 @@ describe("PeerCallManager", () => {
     const host = makeManager(
       "host",
       transport,
-      "host-p",
+      "a-host",
       "host-s",
       "Host",
       makeStream().stream,
@@ -452,7 +628,6 @@ describe("PeerCallManager", () => {
     transport.setState("open");
     await flush();
     expect(host.getSnapshot().status).toBe("waiting");
-    expect(host.getSnapshot().message).toBe("Waiting for someone to join.");
 
     transport.failureKind = "unauthorized";
     transport.setState("closed");
@@ -469,7 +644,7 @@ describe("PeerCallManager", () => {
     const host = makeManager(
       "host",
       hostTransport,
-      "host-p",
+      "a-host",
       "host-s",
       "Host",
       null,
@@ -478,7 +653,7 @@ describe("PeerCallManager", () => {
     const guest = makeManager(
       "guest",
       guestTransport,
-      "guest-p",
+      "b-guest",
       "guest-s",
       "Guest",
       null,

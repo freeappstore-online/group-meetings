@@ -1,11 +1,18 @@
 import type { CallRole } from "./invite";
 import {
+  type ConnectionLogger,
+  summarizeCandidate,
+  summarizeSdp,
+} from "./debugLog";
+import {
   type SignalEnvelope,
   type SignalType,
   type SignalingConnectionState,
   type SignalingTransport,
   SessionTracker,
 } from "./signaling";
+
+export const MAX_PARTICIPANTS = 3;
 
 export const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
   { urls: "stun:stun.l.google.com:19302" },
@@ -22,14 +29,29 @@ export type CallStatus =
   | "media-error"
   | "ended";
 
+export interface RemoteParticipantSnapshot {
+  participantId: string;
+  displayName: string;
+  role: CallRole;
+  stream: MediaStream | null;
+  connectionState: RTCPeerConnectionState | "new";
+  iceConnectionState: RTCIceConnectionState | "new";
+  hasAudio: boolean;
+  hasVideo: boolean;
+}
+
 export interface CallSnapshot {
   status: CallStatus;
   message: string | null;
+  participants: RemoteParticipantSnapshot[];
   remoteName: string | null;
   remoteStream: MediaStream | null;
   muted: boolean;
   cameraOff: boolean;
   role: CallRole;
+  maxParticipants: number;
+  transportLabel: string;
+  transportState: SignalingConnectionState;
 }
 
 export type PeerConnectionFactory = (
@@ -43,11 +65,14 @@ export interface PeerCallManagerOptions {
   sessionId: string;
   displayName: string;
   localStream: MediaStream | null;
+  maxParticipants?: number;
+  logger?: ConnectionLogger;
   createPeerConnection?: PeerConnectionFactory;
   iceServers?: RTCIceServer[];
-  joinRetryMs?: number;
-  joinTimeoutMs?: number;
+  helloRetryMs?: number;
   readyRetryMs?: number;
+  iceRestartDelayMs?: number;
+  maxIceRestarts?: number;
   now?: () => number;
   /** leave() stops local tracks unless this is false. dispose() never does. */
   stopTracksOnLeave?: boolean;
@@ -60,17 +85,16 @@ interface PeerState {
   role: CallRole;
   polite: boolean;
   pc: RTCPeerConnection | null;
+  remoteStream: MediaStream | null;
   makingOffer: boolean;
   ignoreOffer: boolean;
   isSettingRemoteAnswerPending: boolean;
   pendingCandidates: RTCIceCandidateInit[];
+  localReadySent: boolean;
   remoteReady: boolean;
-}
-
-interface AdmittedGuest {
-  participantId: string;
-  sessionId: string;
-  displayName: string;
+  readyRetryTimer: ReturnType<typeof setTimeout> | null;
+  iceRestartTimer: ReturnType<typeof setTimeout> | null;
+  iceRestartAttempts: number;
 }
 
 interface HelloPayload {
@@ -78,21 +102,15 @@ interface HelloPayload {
   role?: CallRole;
 }
 
-interface JoinRequestPayload {
-  displayName?: string;
-}
-
-interface JoinAcceptedPayload {
-  displayName?: string;
-  role?: CallRole;
-}
-
 interface JoinRejectedPayload {
   reason?: string;
+  maxParticipants?: number;
 }
 
 function cleanName(value: unknown, fallback: string): string {
-  return typeof value === "string" && value.trim() ? value.trim().slice(0, 80) : fallback;
+  return typeof value === "string" && value.trim()
+    ? value.trim().slice(0, 80)
+    : fallback;
 }
 
 function descriptionPayload(
@@ -106,15 +124,20 @@ function candidatePayload(candidate: RTCIceCandidate): RTCIceCandidateInit {
   return typeof candidate.toJSON === "function" ? candidate.toJSON() : candidate;
 }
 
+function shortId(id: string): string {
+  return id.slice(0, 8);
+}
+
 const defaultPeerConnectionFactory: PeerConnectionFactory = (configuration) =>
   new RTCPeerConnection(configuration);
 
 /**
- * Owns the signaling state and peer connections for one meeting tab.
+ * Owns signaling state and mesh RTCPeerConnections for one meeting tab
+ * (up to `maxParticipants`, defaulting to 3).
  *
- * Admission is client-enforced: the host admits one guest and rejects other
- * tabs with `room-full`. Media is peer-to-peer; the FreeAppStore room carries
- * only signaling messages.
+ * Every pair of admitted peers uses deterministic Perfect Negotiation
+ * (`polite = selfId < peerId`) so 2- and 3-person joins avoid host-only
+ * deadlocks and recover cleanly from glare or tab reloads.
  */
 export class PeerCallManager {
   private readonly transport: SignalingTransport;
@@ -123,28 +146,27 @@ export class PeerCallManager {
   private readonly sessionId: string;
   private readonly displayName: string;
   private readonly localStream: MediaStream | null;
+  private readonly maxParticipants: number;
+  private readonly logger?: ConnectionLogger;
   private readonly createPeerConnection: PeerConnectionFactory;
   private readonly iceServers: RTCIceServer[];
-  private readonly joinRetryMs: number;
-  private readonly joinTimeoutMs: number;
+  private readonly helloRetryMs: number;
   private readonly readyRetryMs: number;
+  private readonly iceRestartDelayMs: number;
+  private readonly maxIceRestarts: number;
   private readonly now: () => number;
   private readonly stopTracksOnLeave: boolean;
   private readonly sessions = new SessionTracker();
   private readonly listeners = new Set<() => void>();
   private readonly unsubscribes: Array<() => void> = [];
-  private readonly knownNames = new Map<string, string>();
+  private readonly peers = new Map<string, PeerState>();
 
   private snapshot: CallSnapshot;
-  private remote: PeerState | null = null;
-  private admittedGuest: AdmittedGuest | null = null;
   private started = false;
   private disposed = false;
-  private localReadySent = false;
   private lastTransportState: SignalingConnectionState;
-  private joinRetryTimer: ReturnType<typeof setTimeout> | null = null;
-  private joinTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
-  private readyRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private helloRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private statusNotice: string | null = null;
 
   constructor(options: PeerCallManagerOptions) {
     this.transport = options.transport;
@@ -153,12 +175,15 @@ export class PeerCallManager {
     this.sessionId = options.sessionId;
     this.displayName = cleanName(options.displayName, "Guest");
     this.localStream = options.localStream;
+    this.maxParticipants = Math.max(2, options.maxParticipants ?? MAX_PARTICIPANTS);
+    this.logger = options.logger;
     this.createPeerConnection =
       options.createPeerConnection ?? defaultPeerConnectionFactory;
     this.iceServers = options.iceServers ?? DEFAULT_ICE_SERVERS;
-    this.joinRetryMs = options.joinRetryMs ?? 1500;
-    this.joinTimeoutMs = options.joinTimeoutMs ?? 20000;
+    this.helloRetryMs = options.helloRetryMs ?? 2000;
     this.readyRetryMs = options.readyRetryMs ?? 1200;
+    this.iceRestartDelayMs = options.iceRestartDelayMs ?? 2500;
+    this.maxIceRestarts = options.maxIceRestarts ?? 2;
     this.now = options.now ?? Date.now;
     this.stopTracksOnLeave = options.stopTracksOnLeave ?? true;
     this.lastTransportState = this.transport.state;
@@ -168,11 +193,15 @@ export class PeerCallManager {
     this.snapshot = {
       status: "idle",
       message: null,
+      participants: [],
       remoteName: null,
       remoteStream: null,
       muted: audio ? !audio.enabled : true,
       cameraOff: video ? !video.enabled : true,
       role: this.role,
+      maxParticipants: this.maxParticipants,
+      transportLabel: this.transport.transportLabel ?? "Signaling",
+      transportState: this.transport.state,
     };
   }
 
@@ -187,37 +216,33 @@ export class PeerCallManager {
     if (this.started || this.disposed) return;
     this.started = true;
 
+    const tracks = this.localStream?.getTracks() ?? [];
+    this.logger?.info(
+      "mesh",
+      `Starting call as ${this.role} (${this.displayName})`,
+      `participant=${shortId(this.participantId)} session=${shortId(this.sessionId)} max=${this.maxParticipants} localTracks=[${tracks.map((t) => `${t.kind}:${t.readyState}`).join(",") || "none"}]`,
+    );
+
     this.unsubscribes.push(
       this.transport.onEnvelope((envelope) => this.handleEnvelope(envelope)),
       this.transport.onState((state) => this.handleTransportState(state)),
     );
 
-    this.sendHello();
-    if (this.role === "guest") {
-      this.update({ status: "connecting", message: "Asking to join…" });
-      this.sendJoinRequest();
-      this.scheduleJoinRetry();
-      this.joinTimeoutTimer = setTimeout(() => {
-        if (this.disposed || this.remote) return;
-        this.stopJoinTimers();
-        this.update({
-          status: "signaling-error",
-          message: "No one answered the invite. Check the link and try again.",
-        });
-      }, this.joinTimeoutMs);
-    } else {
-      this.update({ status: "waiting", message: "Waiting for someone to join." });
-    }
+    this.sendHello("all");
+    this.scheduleHelloRetry();
+    this.syncStatus("Waiting for others to join.");
   }
 
   toggleMic(): boolean {
     const tracks = this.localStream?.getAudioTracks() ?? [];
     if (tracks.length === 0) {
+      this.logger?.warn("media", "Mic toggle ignored: no local audio track");
       this.update({ message: "No microphone is available for this call." });
       return this.snapshot.muted;
     }
     const nextEnabled = !tracks[0].enabled;
     for (const track of tracks) track.enabled = nextEnabled;
+    this.logger?.info("media", `Microphone ${nextEnabled ? "unmuted" : "muted"}`);
     this.update({ muted: !nextEnabled, message: null });
     return this.snapshot.muted;
   }
@@ -225,11 +250,13 @@ export class PeerCallManager {
   toggleCamera(): boolean {
     const tracks = this.localStream?.getVideoTracks() ?? [];
     if (tracks.length === 0) {
+      this.logger?.warn("media", "Camera toggle ignored: no local video track");
       this.update({ message: "No camera is available for this call." });
       return this.snapshot.cameraOff;
     }
     const nextEnabled = !tracks[0].enabled;
     for (const track of tracks) track.enabled = nextEnabled;
+    this.logger?.info("media", `Camera ${nextEnabled ? "turned on" : "turned off"}`);
     this.update({ cameraOff: !nextEnabled, message: null });
     return this.snapshot.cameraOff;
   }
@@ -239,24 +266,27 @@ export class PeerCallManager {
     if (this.disposed) return;
     this.disposed = true;
     this.started = false;
+    this.logger?.info("mesh", "Disposing PeerCallManager");
     this.clearTimers();
     for (const unsubscribe of this.unsubscribes.splice(0)) unsubscribe();
-    if (this.remote) this.closePeer(this.remote);
-    this.remote = null;
-    this.admittedGuest = null;
+    for (const peer of this.peers.values()) this.closePeer(peer);
+    this.peers.clear();
     this.sessions.clear();
     this.transport.close();
     this.update({
       status: "ended",
       message: null,
+      participants: [],
       remoteName: null,
       remoteStream: null,
+      transportState: "closed",
     });
   }
 
   /** Ends the call and stops every local track. Safe to call twice. */
   leave(): void {
     if (this.disposed) return;
+    this.logger?.info("mesh", "Leaving meeting");
     if (this.started) this.send("leave", {}, "all");
     this.dispose();
     if (this.stopTracksOnLeave) {
@@ -265,7 +295,12 @@ export class PeerCallManager {
   }
 
   private update(patch: Partial<CallSnapshot>): void {
-    this.snapshot = { ...this.snapshot, ...patch };
+    this.snapshot = {
+      ...this.snapshot,
+      ...patch,
+      transportLabel: this.transport.transportLabel ?? this.snapshot.transportLabel,
+      transportState: this.transport.state,
+    };
     for (const listener of this.listeners) listener();
   }
 
@@ -282,72 +317,78 @@ export class PeerCallManager {
     this.transport.send(envelope);
   }
 
-  private sendHello(): void {
+  private sendHello(to: string): void {
     this.send(
       "hello",
       { displayName: this.displayName, role: this.role },
-      "all",
+      to,
     );
   }
 
-  private sendJoinRequest(): void {
-    if (this.role !== "guest" || this.disposed) return;
-    this.send("join-request", { displayName: this.displayName }, "host");
-  }
-
-  private sendReady(): void {
-    const peer = this.remote;
-    if (!peer) return;
+  private sendReady(peer: PeerState): void {
+    if (this.disposed || this.peers.get(peer.participantId) !== peer) return;
     this.send(
       "ready",
       { displayName: this.displayName, role: this.role },
       peer.participantId,
     );
-    this.localReadySent = true;
-    this.scheduleReadyRetry();
+    peer.localReadySent = true;
+    this.scheduleReadyRetry(peer);
   }
 
-  private scheduleJoinRetry(): void {
-    if (this.joinRetryTimer !== null) return;
-    this.joinRetryTimer = setTimeout(() => {
-      this.joinRetryTimer = null;
-      if (this.disposed || this.role !== "guest" || this.remote) return;
-      this.sendJoinRequest();
-      this.scheduleJoinRetry();
-    }, this.joinRetryMs);
+  private scheduleHelloRetry(): void {
+    if (this.helloRetryTimer !== null || this.disposed) return;
+    this.helloRetryTimer = setTimeout(() => {
+      this.helloRetryTimer = null;
+      if (this.disposed || this.peers.size >= this.maxParticipants - 1) return;
+      if (this.transport.state === "open") {
+        this.sendHello("all");
+      }
+      this.scheduleHelloRetry();
+    }, this.helloRetryMs);
   }
 
-  private scheduleReadyRetry(): void {
-    if (this.readyRetryTimer !== null) return;
-    this.readyRetryTimer = setTimeout(() => {
-      this.readyRetryTimer = null;
-      const peer = this.remote;
-      if (this.disposed || !peer || peer.remoteReady || !this.localReadySent) return;
-      this.send(
-        "ready",
-        { displayName: this.displayName, role: this.role },
-        peer.participantId,
-      );
-      this.scheduleReadyRetry();
+  private scheduleReadyRetry(peer: PeerState): void {
+    if (peer.readyRetryTimer !== null || this.disposed) return;
+    peer.readyRetryTimer = setTimeout(() => {
+      peer.readyRetryTimer = null;
+      if (
+        this.disposed ||
+        this.peers.get(peer.participantId) !== peer ||
+        peer.remoteReady ||
+        !peer.localReadySent
+      ) {
+        return;
+      }
+      if (this.transport.state === "open") {
+        this.send(
+          "ready",
+          { displayName: this.displayName, role: this.role },
+          peer.participantId,
+        );
+      }
+      this.scheduleReadyRetry(peer);
     }, this.readyRetryMs);
   }
 
-  private stopJoinTimers(): void {
-    if (this.joinRetryTimer !== null) {
-      clearTimeout(this.joinRetryTimer);
-      this.joinRetryTimer = null;
+  private clearPeerTimers(peer: PeerState): void {
+    if (peer.readyRetryTimer !== null) {
+      clearTimeout(peer.readyRetryTimer);
+      peer.readyRetryTimer = null;
     }
-    if (this.joinTimeoutTimer !== null) {
-      clearTimeout(this.joinTimeoutTimer);
-      this.joinTimeoutTimer = null;
+    if (peer.iceRestartTimer !== null) {
+      clearTimeout(peer.iceRestartTimer);
+      peer.iceRestartTimer = null;
     }
   }
 
   private clearTimers(): void {
-    this.stopJoinTimers();
-    if (this.readyRetryTimer !== null) {
-      clearTimeout(this.readyRetryTimer);
-      this.readyRetryTimer = null;
+    if (this.helloRetryTimer !== null) {
+      clearTimeout(this.helloRetryTimer);
+      this.helloRetryTimer = null;
+    }
+    for (const peer of this.peers.values()) {
+      this.clearPeerTimers(peer);
     }
   }
 
@@ -355,6 +396,11 @@ export class PeerCallManager {
     if (this.disposed) return;
     const wasOpen = this.lastTransportState === "open";
     this.lastTransportState = state;
+    this.logger?.info(
+      "signaling",
+      `CallManager observed transport state=${state}`,
+      `label=${this.transport.transportLabel ?? "unknown"} peers=${this.peers.size}`,
+    );
 
     if (state === "error") {
       if (this.snapshot.status !== "room-full" && this.snapshot.status !== "ended") {
@@ -380,28 +426,14 @@ export class PeerCallManager {
     }
 
     if (state === "open" && !wasOpen) {
-      if (this.snapshot.status === "signaling-error") {
-        if (this.remote?.pc?.connectionState === "connected") {
-          this.update({ status: "connected", message: null });
-        } else if (this.remote) {
-          this.update({ status: "connecting", message: null });
-        } else if (this.role === "host") {
-          this.update({ status: "waiting", message: "Waiting for someone to join." });
-        } else {
-          this.update({ status: "connecting", message: "Asking to join…" });
-        }
+      this.sendHello("all");
+      for (const peer of this.peers.values()) {
+        peer.remoteReady = false;
+        this.sendReady(peer);
       }
-      // Re-run the handshake after the room reconnects. The room service
-      // reconnects on its own; this tells the other side we are still here.
-      this.sendHello();
-      if (this.remote) {
-        this.remote.remoteReady = false;
-        this.sendReady();
-      } else if (this.role === "guest") {
-        // The first join-request may have been dropped while the socket was
-        // still connecting. Send it again as soon as the room opens.
-        this.sendJoinRequest();
-      }
+      this.syncStatus();
+    } else {
+      this.update({});
     }
   }
 
@@ -428,17 +460,20 @@ export class PeerCallManager {
     ) {
       return;
     }
-    if (!this.sessions.accept(envelope)) return;
+    if (!this.sessions.accept(envelope)) {
+      this.logger?.warn(
+        "signaling",
+        `Ignored stale ${envelope.type} from ${shortId(envelope.from)}`,
+        `session=${shortId(envelope.sessionId)}`,
+      );
+      return;
+    }
 
     switch (envelope.type) {
       case "hello":
-        this.handleHello(envelope);
-        break;
       case "join-request":
-        this.handleJoinRequest(envelope);
-        break;
       case "join-accepted":
-        this.handleJoinAccepted(envelope);
+        this.handleHello(envelope);
         break;
       case "join-rejected":
         this.handleJoinRejected(envelope);
@@ -461,117 +496,140 @@ export class PeerCallManager {
     }
   }
 
-  private handleHello(envelope: SignalEnvelope): void {
-    const payload = (envelope.payload ?? {}) as HelloPayload;
-    const name = cleanName(payload.displayName, "Guest");
-    this.knownNames.set(envelope.from, name);
-
-    if (
-      this.remote &&
-      this.remote.participantId === envelope.from &&
-      this.remote.sessionId !== envelope.sessionId
-    ) {
-      // The other tab reloaded. Tear down its old peer connection and start a
-      // fresh handshake instead of mixing messages from two sessions.
-      this.closeRemote();
-      this.admittedGuest = null;
-      if (this.role === "host") {
-        this.update({
-          status: "waiting",
-          message: "Waiting for someone to join.",
-          remoteName: null,
-        });
-      } else {
-        this.update({
-          status: "connecting",
-          message: "Rejoining the meeting…",
-          remoteName: null,
-        });
-        this.sendJoinRequest();
-        this.scheduleJoinRetry();
-      }
+  /**
+   * Picks one admitted participant to emit `room-full` rejections so a 4th
+   * visitor does not get flooded with duplicate rejections.
+   */
+  private isAdmissionCoordinator(): boolean {
+    if (this.role === "host") return true;
+    for (const peer of this.peers.values()) {
+      if (peer.role === "host") return false;
     }
+    const allIds = [this.participantId, ...this.peers.keys()].sort();
+    return allIds[0] === this.participantId;
   }
 
-  private handleJoinRequest(envelope: SignalEnvelope): void {
-    if (this.role !== "host") return;
-    const payload = (envelope.payload ?? {}) as JoinRequestPayload;
-    const name = cleanName(
-      payload.displayName,
-      this.knownNames.get(envelope.from) ?? "Guest",
-    );
+  private handleHello(envelope: SignalEnvelope): void {
+    const payload = (envelope.payload ?? {}) as HelloPayload;
+    const peerRole: CallRole = payload.role === "host" ? "host" : "guest";
+    const fallbackName = peerRole === "host" ? "Host" : "Guest";
+    const name = cleanName(payload.displayName, fallbackName);
+    const existing = this.peers.get(envelope.from);
 
-    if (
-      this.admittedGuest &&
-      (this.admittedGuest.participantId !== envelope.from ||
-        this.admittedGuest.sessionId !== envelope.sessionId)
-    ) {
-      this.send("join-rejected", { reason: "room-full" }, envelope.from);
+    if (existing) {
+      if (existing.sessionId !== envelope.sessionId) {
+        this.logger?.warn(
+          "mesh",
+          `Peer ${name} (${shortId(envelope.from)}) reloaded; resetting peer connection`,
+          `oldSession=${shortId(existing.sessionId)} newSession=${shortId(envelope.sessionId)}`,
+        );
+        this.removePeer(envelope.from);
+        const fresh = this.createPeerEntry(
+          envelope.from,
+          envelope.sessionId,
+          name,
+          peerRole,
+        );
+        this.sendHello(envelope.from);
+        this.ensurePeer(fresh);
+        this.sendReady(fresh);
+        this.syncStatus();
+        return;
+      }
+
+      if (existing.displayName !== name) {
+        existing.displayName = name;
+        this.syncStatus();
+      }
+      if (envelope.to === "all" || envelope.to === "host") {
+        this.sendHello(envelope.from);
+        if (!existing.localReadySent) {
+          this.sendReady(existing);
+        }
+      }
       return;
     }
 
-    this.admittedGuest = {
-      participantId: envelope.from,
-      sessionId: envelope.sessionId,
-      displayName: name,
-    };
-    this.setRemote(envelope.from, envelope.sessionId, name, "guest");
-    this.update({
-      status: "connecting",
-      message: null,
-      remoteName: name,
-    });
-    this.send(
-      "join-accepted",
-      { displayName: this.displayName, role: "host" },
-      envelope.from,
-    );
-    this.sendReady();
-  }
+    if (this.peers.size >= this.maxParticipants - 1) {
+      this.logger?.warn(
+        "mesh",
+        `Room full (${this.peers.size + 1}/${this.maxParticipants}); ignoring ${name} (${shortId(envelope.from)})`,
+      );
+      if (this.isAdmissionCoordinator()) {
+        this.send(
+          "join-rejected",
+          { reason: "room-full", maxParticipants: this.maxParticipants },
+          envelope.from,
+        );
+      }
+      return;
+    }
 
-  private handleJoinAccepted(envelope: SignalEnvelope): void {
-    if (this.role !== "guest") return;
-    const payload = (envelope.payload ?? {}) as JoinAcceptedPayload;
-    const name = cleanName(
-      payload.displayName,
-      this.knownNames.get(envelope.from) ?? "Host",
+    this.statusNotice = null;
+    const peer = this.createPeerEntry(
+      envelope.from,
+      envelope.sessionId,
+      name,
+      peerRole,
     );
-    this.stopJoinTimers();
-    this.setRemote(envelope.from, envelope.sessionId, name, "host");
-    this.update({
-      status: "connecting",
-      message: null,
-      remoteName: name,
-    });
-    this.ensurePeer();
-    this.sendReady();
+    this.logger?.info(
+      "mesh",
+      `Admitted peer ${name} (${shortId(envelope.from)})`,
+      `polite=${String(peer.polite)} roomSize=${this.peers.size + 1}/${this.maxParticipants}`,
+    );
+
+    if (envelope.to === "all" || envelope.to === "host") {
+      this.sendHello(envelope.from);
+    }
+    this.ensurePeer(peer);
+    this.sendReady(peer);
+    this.syncStatus();
   }
 
   private handleJoinRejected(envelope: SignalEnvelope): void {
-    if (this.role !== "guest") return;
     const payload = (envelope.payload ?? {}) as JoinRejectedPayload;
-    this.stopJoinTimers();
-    this.closeRemote();
+    const limit = payload.maxParticipants ?? this.maxParticipants;
+    this.logger?.warn(
+      "mesh",
+      `Rejected by room (${payload.reason ?? "unknown"})`,
+      `from=${shortId(envelope.from)} limit=${limit}`,
+    );
+    this.clearTimers();
+    for (const peer of this.peers.values()) this.closePeer(peer);
+    this.peers.clear();
+    this.transport.close();
     this.update({
       status: payload.reason === "room-full" ? "room-full" : "signaling-error",
       message:
         payload.reason === "room-full"
-          ? "This meeting already has two people."
-          : "The host could not admit this tab.",
+          ? `This meeting already has ${limit} people.`
+          : "Could not join this meeting room.",
+      participants: [],
       remoteName: null,
+      remoteStream: null,
+      transportState: "closed",
     });
-    this.transport.close();
   }
 
   private handleReady(envelope: SignalEnvelope): void {
-    const peer = this.remote;
-    if (!peer || peer.participantId !== envelope.from) return;
-    if (peer.sessionId !== envelope.sessionId) return;
+    const peer = this.peers.get(envelope.from);
+    if (!peer || peer.sessionId !== envelope.sessionId) {
+      if (!peer && this.peers.size < this.maxParticipants - 1) {
+        this.handleHello(envelope);
+      }
+      return;
+    }
 
+    if (!peer.remoteReady) {
+      this.logger?.info(
+        "mesh",
+        `Peer ${peer.displayName} (${shortId(peer.participantId)}) is ready`,
+      );
+    }
     peer.remoteReady = true;
-    if (this.readyRetryTimer !== null) {
-      clearTimeout(this.readyRetryTimer);
-      this.readyRetryTimer = null;
+    if (peer.readyRetryTimer !== null) {
+      clearTimeout(peer.readyRetryTimer);
+      peer.readyRetryTimer = null;
     }
 
     if (
@@ -579,11 +637,16 @@ export class PeerCallManager {
       peer.pc.connectionState === "failed" ||
       peer.pc.connectionState === "closed"
     ) {
-      this.ensurePeer();
+      if (peer.pc) {
+        this.logger?.warn(
+          "webrtc",
+          `Recreating ${peer.pc.connectionState} PeerConnection for ${peer.displayName}`,
+        );
+        this.closePeer(peer);
+      }
+      this.ensurePeer(peer);
     }
 
-    // Both sides may offer; perfect negotiation resolves the glare. The guest
-    // is impolite, so it keeps its own offer when both arrive together.
     if (peer.pc && peer.pc.connectionState !== "connected") {
       void this.negotiate(peer);
     }
@@ -598,37 +661,61 @@ export class PeerCallManager {
       return;
     }
 
-    let peer = this.remote;
-    if (!peer || peer.participantId !== envelope.from) {
-      if (this.role === "guest") return;
-      return;
+    let peer = this.peers.get(envelope.from);
+    if (!peer) {
+      if (this.peers.size >= this.maxParticipants - 1) {
+        this.logger?.warn(
+          "webrtc",
+          `Dropped ${description.type} from non-admitted peer ${shortId(envelope.from)}`,
+        );
+        return;
+      }
+      peer = this.createPeerEntry(
+        envelope.from,
+        envelope.sessionId,
+        "Participant",
+        "guest",
+      );
+      this.sendHello(envelope.from);
     }
     if (peer.sessionId !== envelope.sessionId) return;
     if (!peer.pc) {
-      peer = this.ensurePeer();
-      if (!peer) return;
+      this.ensurePeer(peer);
     }
 
     const pc = peer.pc;
     if (!pc) return;
+
+    this.logger?.info(
+      "webrtc",
+      `← ${description.type} from ${peer.displayName} (${shortId(peer.participantId)})`,
+      `${summarizeSdp(description.sdp)} signalingState=${pc.signalingState} makingOffer=${String(peer.makingOffer)} polite=${String(peer.polite)}`,
+    );
 
     const readyForOffer =
       !peer.makingOffer &&
       (pc.signalingState === "stable" || peer.isSettingRemoteAnswerPending);
     const offerCollision = description.type === "offer" && !readyForOffer;
     peer.ignoreOffer = !peer.polite && offerCollision;
-    if (peer.ignoreOffer) return;
+
+    if (peer.ignoreOffer) {
+      this.logger?.warn(
+        "webrtc",
+        `Ignored colliding offer from ${peer.displayName} (impolite peer)`,
+      );
+      return;
+    }
 
     peer.isSettingRemoteAnswerPending = description.type === "answer";
     try {
       if (offerCollision) {
-        await Promise.all([
-          pc.setLocalDescription({ type: "rollback" }),
-          pc.setRemoteDescription(description),
-        ]);
-      } else {
-        await pc.setRemoteDescription(description);
+        this.logger?.warn(
+          "webrtc",
+          `Rolling back local offer for colliding offer from ${peer.displayName} (polite peer)`,
+        );
+        await pc.setLocalDescription({ type: "rollback" });
       }
+      await pc.setRemoteDescription(description);
       peer.isSettingRemoteAnswerPending = false;
       await this.flushCandidates(peer);
 
@@ -636,11 +723,23 @@ export class PeerCallManager {
         await pc.setLocalDescription();
         if (pc.localDescription?.type === "answer") {
           const answer = descriptionPayload(pc.localDescription);
-          if (answer) this.send("answer", answer, peer.participantId);
+          if (answer) {
+            this.logger?.info(
+              "webrtc",
+              `→ answer to ${peer.displayName} (${shortId(peer.participantId)})`,
+              summarizeSdp(answer.sdp),
+            );
+            this.send("answer", answer, peer.participantId);
+          }
         }
       }
-    } catch {
+    } catch (error) {
       peer.isSettingRemoteAnswerPending = false;
+      this.logger?.error(
+        "webrtc",
+        `Negotiation failed with ${peer.displayName}`,
+        error instanceof Error ? error.message : String(error),
+      );
       if (!peer.ignoreOffer) {
         this.update({
           status: "signaling-error",
@@ -654,118 +753,231 @@ export class PeerCallManager {
     const candidate = envelope.payload as RTCIceCandidateInit | null;
     if (!candidate || typeof candidate.candidate !== "string") return;
 
-    const peer = this.remote;
-    if (!peer || peer.participantId !== envelope.from) return;
-    if (peer.sessionId !== envelope.sessionId) return;
-    if (!peer.pc) return;
+    const peer = this.peers.get(envelope.from);
+    if (!peer || peer.sessionId !== envelope.sessionId || !peer.pc) return;
 
     if (!peer.pc.remoteDescription) {
       peer.pendingCandidates.push(candidate);
+      this.logger?.info(
+        "ice",
+        `Buffered early ICE candidate from ${peer.displayName} (${peer.pendingCandidates.length} queued)`,
+        summarizeCandidate(candidate.candidate),
+      );
       return;
     }
+
     try {
       await peer.pc.addIceCandidate(candidate);
-    } catch {
-      // Candidates can arrive after a rollback; they are safe to discard.
+      this.logger?.info(
+        "ice",
+        `Added remote ICE candidate from ${peer.displayName}`,
+        summarizeCandidate(candidate.candidate),
+      );
+    } catch (error) {
+      this.logger?.warn(
+        "ice",
+        `Discarded ICE candidate from ${peer.displayName}`,
+        error instanceof Error ? error.message : String(error),
+      );
     }
   }
 
   private async flushCandidates(peer: PeerState): Promise<void> {
     if (!peer.pc) return;
     const queued = peer.pendingCandidates.splice(0);
+    if (queued.length > 0) {
+      this.logger?.info(
+        "ice",
+        `Flushing ${queued.length} buffered ICE candidate(s) for ${peer.displayName}`,
+      );
+    }
     for (const candidate of queued) {
       try {
         await peer.pc.addIceCandidate(candidate);
       } catch {
-        // A stale candidate does not invalidate the negotiated session.
+        // Stale candidates from a rolled-back offer are safe to discard.
       }
     }
   }
 
   private handleRemoteLeave(envelope: SignalEnvelope): void {
-    const peer = this.remote;
-    if (!peer || peer.participantId !== envelope.from) return;
-    this.closeRemote();
-    this.admittedGuest = null;
-    this.update({
-      status: "peer-left",
-      message: "The other person left the call.",
-      remoteName: null,
-      remoteStream: null,
-    });
+    const peer = this.peers.get(envelope.from);
+    if (!peer) return;
+    const name = peer.displayName;
+    this.logger?.info(
+      "mesh",
+      `Peer ${name} (${shortId(envelope.from)}) left the call`,
+    );
+    this.removePeer(envelope.from);
+    this.scheduleHelloRetry();
+    if (this.peers.size === 0) {
+      this.update({
+        status: "peer-left",
+        message: `${name} left the call.`,
+        participants: [],
+        remoteName: null,
+        remoteStream: null,
+      });
+    } else {
+      this.statusNotice = `${name} left the call.`;
+      this.syncStatus();
+    }
   }
 
-  private setRemote(
+  private createPeerEntry(
     participantId: string,
     sessionId: string,
     displayName: string,
     role: CallRole,
-  ): void {
-    if (
-      this.remote &&
-      (this.remote.participantId !== participantId ||
-        this.remote.sessionId !== sessionId)
-    ) {
-      this.closeRemote();
-    }
-    if (
-      !this.remote ||
-      this.remote.participantId !== participantId ||
-      this.remote.sessionId !== sessionId
-    ) {
-      this.remote = {
-        participantId,
-        sessionId,
-        displayName,
-        role,
-        polite: this.role === "host",
-        pc: null,
-        makingOffer: false,
-        ignoreOffer: false,
-        isSettingRemoteAnswerPending: false,
-        pendingCandidates: [],
-        remoteReady: false,
-      };
-      this.localReadySent = false;
-    } else {
-      this.remote.displayName = displayName;
-      this.remote.role = role;
-    }
+  ): PeerState {
+    const peer: PeerState = {
+      participantId,
+      sessionId,
+      displayName,
+      role,
+      polite: this.participantId < participantId,
+      pc: null,
+      remoteStream: null,
+      makingOffer: false,
+      ignoreOffer: false,
+      isSettingRemoteAnswerPending: false,
+      pendingCandidates: [],
+      localReadySent: false,
+      remoteReady: false,
+      readyRetryTimer: null,
+      iceRestartTimer: null,
+      iceRestartAttempts: 0,
+    };
+    this.peers.set(participantId, peer);
+    return peer;
   }
 
-  private ensurePeer(): PeerState | null {
-    const peer = this.remote;
-    if (!peer) return null;
-    if (peer.pc) return peer;
+  private ensurePeer(peer: PeerState): RTCPeerConnection {
+    if (peer.pc) return peer.pc;
 
     const pc = this.createPeerConnection({ iceServers: this.iceServers });
     peer.pc = pc;
+    this.logger?.info(
+      "webrtc",
+      `Created RTCPeerConnection for ${peer.displayName} (${shortId(peer.participantId)})`,
+      `polite=${String(peer.polite)}`,
+    );
 
     pc.onicecandidate = (event) => {
-      if (!event.candidate) return;
+      if (!event.candidate) {
+        this.logger?.info(
+          "ice",
+          `ICE gathering complete for ${peer.displayName}`,
+        );
+        return;
+      }
+      this.logger?.info(
+        "ice",
+        `→ local ICE candidate to ${peer.displayName}`,
+        summarizeCandidate(event.candidate.candidate),
+      );
       this.send("ice", candidatePayload(event.candidate), peer.participantId);
     };
+
+    pc.oniceconnectionstatechange = () => {
+      if (this.peers.get(peer.participantId) !== peer) return;
+      this.logger?.info(
+        "ice",
+        `${peer.displayName} iceConnectionState=${pc.iceConnectionState}`,
+      );
+      this.syncStatus();
+    };
+
+    pc.onicegatheringstatechange = () => {
+      if (this.peers.get(peer.participantId) !== peer) return;
+      this.logger?.info(
+        "ice",
+        `${peer.displayName} iceGatheringState=${pc.iceGatheringState}`,
+      );
+    };
+
+    pc.onsignalingstatechange = () => {
+      if (this.peers.get(peer.participantId) !== peer) return;
+      this.logger?.info(
+        "webrtc",
+        `${peer.displayName} signalingState=${pc.signalingState}`,
+      );
+    };
+
     pc.ontrack = (event) => {
-      const stream = event.streams[0] ?? null;
-      if (stream) this.update({ remoteStream: stream });
-    };
-    pc.onconnectionstatechange = () => {
-      if (this.remote !== peer) return;
-      if (pc.connectionState === "connected") {
-        this.update({ status: "connected", message: null });
-      } else if (pc.connectionState === "failed") {
-        this.update({
-          status: "signaling-error",
-          message: "The media connection failed. Leave and try again.",
-        });
-      } else if (pc.connectionState === "disconnected") {
-        this.update({
-          status: "connecting",
-          message: "Reconnecting to the other person…",
-        });
+      if (this.peers.get(peer.participantId) !== peer) return;
+      const track = event.track;
+      const incomingStream = event.streams?.[0] ?? null;
+
+      if (track) {
+        if (!peer.remoteStream) {
+          peer.remoteStream =
+            typeof MediaStream !== "undefined" ? new MediaStream() : incomingStream;
+        }
+        if (
+          peer.remoteStream &&
+          typeof peer.remoteStream.addTrack === "function" &&
+          !peer.remoteStream.getTracks().some((t) => t.id === track.id)
+        ) {
+          peer.remoteStream.addTrack(track);
+        }
+        this.logger?.info(
+          "media",
+          `← remote ${track.kind} track from ${peer.displayName}`,
+          `readyState=${track.readyState} muted=${String(track.muted)} streams=${event.streams?.length ?? 0}`,
+        );
+        const publish = () => {
+          if (this.disposed || this.peers.get(peer.participantId) !== peer) return;
+          this.syncStatus();
+        };
+        track.onunmute = publish;
+        track.onmute = publish;
+        track.onended = () => {
+          if (peer.remoteStream && typeof peer.remoteStream.removeTrack === "function") {
+            peer.remoteStream.removeTrack(track);
+          }
+          publish();
+        };
+      } else if (incomingStream) {
+        peer.remoteStream = incomingStream;
       }
+
+      this.syncStatus();
     };
+
+    pc.onconnectionstatechange = () => {
+      if (this.peers.get(peer.participantId) !== peer) return;
+      this.logger?.log(
+        pc.connectionState === "failed"
+          ? "error"
+          : pc.connectionState === "disconnected"
+            ? "warn"
+            : "info",
+        "webrtc",
+        `${peer.displayName} connectionState=${pc.connectionState}`,
+      );
+
+      if (pc.connectionState === "connected") {
+        peer.iceRestartAttempts = 0;
+        if (peer.iceRestartTimer !== null) {
+          clearTimeout(peer.iceRestartTimer);
+          peer.iceRestartTimer = null;
+        }
+        this.statusNotice = null;
+      } else if (pc.connectionState === "disconnected") {
+        this.scheduleIceRestart(peer, this.iceRestartDelayMs);
+      } else if (pc.connectionState === "failed") {
+        this.tryIceRestart(peer);
+      }
+      this.syncStatus();
+    };
+
     pc.onnegotiationneeded = () => {
+      this.logger?.info(
+        "webrtc",
+        `onnegotiationneeded for ${peer.displayName}`,
+        `remoteReady=${String(peer.remoteReady)} signalingState=${pc.signalingState}`,
+      );
       void this.negotiate(peer);
     };
 
@@ -773,12 +985,15 @@ export class PeerCallManager {
     for (const track of tracks) {
       try {
         pc.addTrack(track, this.localStream as MediaStream);
-      } catch {
-        // A stopped track cannot be added; the call can continue without it.
+      } catch (error) {
+        this.logger?.warn(
+          "media",
+          `Failed adding local ${track.kind} track for ${peer.displayName}`,
+          error instanceof Error ? error.message : String(error),
+        );
       }
     }
-    // Ensure at least recvonly audio/video m-lines exist so listen-only calls
-    // still gather ICE candidates and complete WebRTC negotiation.
+    // Ensure audio/video m-lines exist when joining listen-only so ICE still runs.
     if (typeof pc.addTransceiver === "function") {
       if (!tracks.some((track) => track.kind === "audio")) {
         pc.addTransceiver("audio", { direction: "recvonly" });
@@ -788,21 +1003,94 @@ export class PeerCallManager {
       }
     }
 
-    return peer;
+    return pc;
+  }
+
+  private scheduleIceRestart(peer: PeerState, delayMs: number): void {
+    if (peer.iceRestartTimer !== null || this.disposed) return;
+    peer.iceRestartTimer = setTimeout(() => {
+      peer.iceRestartTimer = null;
+      if (this.disposed || this.peers.get(peer.participantId) !== peer || !peer.pc) {
+        return;
+      }
+      if (
+        peer.pc.connectionState === "disconnected" ||
+        peer.pc.connectionState === "failed"
+      ) {
+        this.tryIceRestart(peer);
+      }
+    }, delayMs);
+  }
+
+  private tryIceRestart(peer: PeerState): void {
+    if (this.disposed || this.peers.get(peer.participantId) !== peer || !peer.pc) {
+      return;
+    }
+    if (this.transport.state !== "open") {
+      this.logger?.warn(
+        "ice",
+        `Skipping ICE restart for ${peer.displayName}: signaling state=${this.transport.state}`,
+      );
+      return;
+    }
+    if (peer.iceRestartAttempts >= this.maxIceRestarts) {
+      this.logger?.error(
+        "ice",
+        `Exhausted ${this.maxIceRestarts} ICE restart attempts for ${peer.displayName}`,
+      );
+      this.syncStatus();
+      return;
+    }
+    peer.iceRestartAttempts += 1;
+    this.logger?.warn(
+      "ice",
+      `Attempting ICE restart #${peer.iceRestartAttempts} for ${peer.displayName}`,
+    );
+    if (typeof peer.pc.restartIce === "function") {
+      peer.pc.restartIce();
+    }
+    void this.negotiate(peer);
   }
 
   private async negotiate(peer: PeerState): Promise<void> {
-    if (this.disposed || this.remote !== peer || !peer.pc) return;
-    if (!peer.remoteReady) return;
-    if (peer.makingOffer || peer.pc.signalingState !== "stable") return;
+    if (this.disposed || this.peers.get(peer.participantId) !== peer || !peer.pc) {
+      return;
+    }
+    if (!peer.remoteReady) {
+      this.logger?.info(
+        "webrtc",
+        `Deferring negotiate with ${peer.displayName} until peer is ready`,
+      );
+      return;
+    }
+    if (peer.makingOffer || peer.pc.signalingState !== "stable") {
+      this.logger?.info(
+        "webrtc",
+        `Skipping negotiate with ${peer.displayName}`,
+        `makingOffer=${String(peer.makingOffer)} signalingState=${peer.pc.signalingState}`,
+      );
+      return;
+    }
 
     peer.makingOffer = true;
     try {
       await peer.pc.setLocalDescription();
       if (peer.pc.localDescription?.type !== "offer") return;
       const offer = descriptionPayload(peer.pc.localDescription);
-      if (offer) this.send("offer", offer, peer.participantId);
-    } catch {
+      if (offer) {
+        this.logger?.info(
+          "webrtc",
+          `→ offer to ${peer.displayName} (${shortId(peer.participantId)})`,
+          summarizeSdp(offer.sdp),
+        );
+        this.send("offer", offer, peer.participantId);
+      }
+    } catch (error) {
+      this.logger?.error(
+        "webrtc",
+        `Failed creating offer for ${peer.displayName}`,
+        error instanceof Error ? error.message : String(error),
+      );
       this.update({
         status: "signaling-error",
         message: "Could not start the call. Leave and try again.",
@@ -812,20 +1100,120 @@ export class PeerCallManager {
     }
   }
 
-  private closeRemote(): void {
-    if (this.remote) this.closePeer(this.remote);
-    this.remote = null;
-    this.localReadySent = false;
-    if (this.readyRetryTimer !== null) {
-      clearTimeout(this.readyRetryTimer);
-      this.readyRetryTimer = null;
+  private buildParticipantSnapshots(): RemoteParticipantSnapshot[] {
+    return Array.from(this.peers.values()).map((peer) => {
+      const tracks = peer.remoteStream?.getTracks() ?? [];
+      const stream =
+        tracks.length > 0 && typeof MediaStream !== "undefined"
+          ? new MediaStream(tracks)
+          : peer.remoteStream;
+      return {
+        participantId: peer.participantId,
+        displayName: peer.displayName,
+        role: peer.role,
+        stream,
+        connectionState: peer.pc?.connectionState ?? "new",
+        iceConnectionState: peer.pc?.iceConnectionState ?? "new",
+        hasAudio: tracks.some((t) => t.kind === "audio" && t.readyState !== "ended"),
+        hasVideo: tracks.some((t) => t.kind === "video" && t.readyState !== "ended"),
+      };
+    });
+  }
+
+  private syncStatus(defaultWaitingMessage?: string): void {
+    if (this.disposed) return;
+    if (this.snapshot.status === "room-full") return;
+
+    const participants = this.buildParticipantSnapshots();
+    const first = participants[0] ?? null;
+    const remoteName =
+      participants.length === 0
+        ? null
+        : participants.map((p) => p.displayName).join(", ");
+    const remoteStream = first?.stream ?? null;
+
+    if (this.transport.state === "error") {
+      this.update({
+        status: "signaling-error",
+        message: this.transportErrorMessage(),
+        participants,
+        remoteName,
+        remoteStream,
+      });
+      return;
     }
+
+    if (participants.length === 0) {
+      this.update({
+        status: "waiting",
+        message: this.statusNotice ?? defaultWaitingMessage ?? "Waiting for others to join.",
+        participants,
+        remoteName,
+        remoteStream,
+      });
+      return;
+    }
+
+    const anyConnected = participants.some((p) => p.connectionState === "connected");
+    const allExhausted = participants.every(
+      (p) =>
+        p.connectionState === "failed" &&
+        (this.peers.get(p.participantId)?.iceRestartAttempts ?? 0) >=
+          this.maxIceRestarts,
+    );
+
+    if (allExhausted) {
+      this.update({
+        status: "signaling-error",
+        message: "The media connection failed. Leave and try again.",
+        participants,
+        remoteName,
+        remoteStream,
+      });
+      return;
+    }
+
+    if (anyConnected) {
+      const connectingPeers = participants.filter(
+        (p) => p.connectionState !== "connected",
+      );
+      this.update({
+        status: "connected",
+        message:
+          connectingPeers.length > 0
+            ? `Connecting to ${connectingPeers.map((p) => p.displayName).join(", ")}…`
+            : this.statusNotice,
+        participants,
+        remoteName,
+        remoteStream,
+      });
+      return;
+    }
+
+    this.update({
+      status: "connecting",
+      message: this.statusNotice ?? `Connecting to ${remoteName}…`,
+      participants,
+      remoteName,
+      remoteStream,
+    });
+  }
+
+  private removePeer(participantId: string): void {
+    const peer = this.peers.get(participantId);
+    if (!peer) return;
+    this.clearPeerTimers(peer);
+    this.closePeer(peer);
+    this.peers.delete(participantId);
   }
 
   private closePeer(peer: PeerState): void {
     const pc = peer.pc;
     if (!pc) return;
     pc.onicecandidate = null;
+    pc.oniceconnectionstatechange = null;
+    pc.onicegatheringstatechange = null;
+    pc.onsignalingstatechange = null;
     pc.ontrack = null;
     pc.onconnectionstatechange = null;
     pc.onnegotiationneeded = null;
@@ -835,7 +1223,7 @@ export class PeerCallManager {
       // The connection may already be closed by the browser.
     }
     peer.pc = null;
+    peer.remoteStream = null;
     peer.pendingCandidates = [];
-    this.update({ remoteStream: null });
   }
 }

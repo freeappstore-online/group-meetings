@@ -8,6 +8,8 @@ export class FakePeerConnection {
   remoteDescription: RTCSessionDescription | null = null;
   signalingState: RTCSignalingState = "stable";
   connectionState: RTCPeerConnectionState = "new";
+  iceConnectionState: RTCIceConnectionState = "new";
+  iceGatheringState: RTCIceGatheringState = "new";
   closed = false;
   rollbackCount = 0;
   iceRestarted = false;
@@ -16,7 +18,10 @@ export class FakePeerConnection {
   addedCandidates: RTCIceCandidateInit[] = [];
 
   onicecandidate: ((event: { candidate: RTCIceCandidate | null }) => void) | null = null;
-  ontrack: ((event: { streams: MediaStream[] }) => void) | null = null;
+  oniceconnectionstatechange: (() => void) | null = null;
+  onicegatheringstatechange: (() => void) | null = null;
+  onsignalingstatechange: (() => void) | null = null;
+  ontrack: ((event: { track?: MediaStreamTrack; streams: MediaStream[] }) => void) | null = null;
   onconnectionstatechange: (() => void) | null = null;
   onnegotiationneeded: (() => void) | null = null;
 
@@ -105,12 +110,28 @@ export class FakePeerConnection {
     this.onicecandidate?.({ candidate: candidate as RTCIceCandidate });
   }
 
-  emitTrack(_track: MediaStreamTrack, stream: MediaStream): void {
-    this.ontrack?.({ streams: [stream] });
+  emitTrack(track: MediaStreamTrack, stream?: MediaStream): void {
+    this.ontrack?.({ track, streams: stream ? [stream] : [] });
   }
 
   simulateConnected(): void {
     this.connectionState = "connected";
+    this.iceConnectionState = "connected";
+    this.oniceconnectionstatechange?.();
+    this.onconnectionstatechange?.();
+  }
+
+  simulateDisconnected(): void {
+    this.connectionState = "disconnected";
+    this.iceConnectionState = "disconnected";
+    this.oniceconnectionstatechange?.();
+    this.onconnectionstatechange?.();
+  }
+
+  simulateFailed(): void {
+    this.connectionState = "failed";
+    this.iceConnectionState = "failed";
+    this.oniceconnectionstatechange?.();
     this.onconnectionstatechange?.();
   }
 }

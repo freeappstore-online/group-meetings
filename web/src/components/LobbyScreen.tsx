@@ -19,6 +19,7 @@ export interface LobbyScreenProps {
   roomId: string;
   role: CallRole;
   initialDisplayName: string;
+  accountName?: string | null;
   onDisplayNameChange?: (name: string) => void;
   onJoin: (payload: LobbyJoinPayload) => void;
   onBack: () => void;
@@ -96,6 +97,7 @@ export function LobbyScreen({
   roomId,
   role,
   initialDisplayName,
+  accountName = null,
   onDisplayNameChange,
   onJoin,
   onBack,
@@ -103,13 +105,26 @@ export function LobbyScreen({
   onSignIn,
 }: LobbyScreenProps) {
   const media = useLocalMedia();
-  const [displayName, setDisplayName] = useState(initialDisplayName);
+  const [displayName, setDisplayName] = useState(
+    () => initialDisplayName || accountName || "",
+  );
   const [nameError, setNameError] = useState(false);
   const [copied, setCopied] = useState(false);
   const [showSignIn, setShowSignIn] = useState(false);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const nameRef = useRef<HTMLInputElement | null>(null);
   const copyTimer = useRef<number | null>(null);
+  const editedNameRef = useRef(Boolean(initialDisplayName.trim()));
+
+  useEffect(() => {
+    if (
+      accountName &&
+      !editedNameRef.current &&
+      !displayName.trim()
+    ) {
+      setDisplayName(accountName);
+    }
+  }, [accountName, displayName]);
 
   useEffect(() => {
     if (videoRef.current) videoRef.current.srcObject = media.stream;
@@ -136,6 +151,7 @@ export function LobbyScreen({
   };
 
   const handleName = (value: string) => {
+    editedNameRef.current = true;
     setDisplayName(value);
     setNameError(false);
     onDisplayNameChange?.(value);

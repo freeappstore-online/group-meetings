@@ -1,4 +1,4 @@
-import { type FormEvent, useEffect, useState } from "react";
+import { type FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import { type User } from "@freeappstore/sdk";
 import { type NavItem, Shell } from "@freeappstore/sdk/ui";
 import { CallStage } from "./components/CallStage";
@@ -42,6 +42,7 @@ export default function App() {
   const [path, setPath] = useState<string>(() => window.location.pathname);
   const [joined, setJoined] = useState<JoinedCall | null>(null);
   const [user, setUser] = useState<User | null>(fas.auth.user);
+  const activeCallStreamRef = useRef<MediaStream | null>(null);
 
   useEffect(() => {
     let alive = true;
@@ -69,13 +70,21 @@ export default function App() {
     // joined call goes away.
     return () => {
       joined?.stream?.getTracks().forEach((track) => track.stop());
+      activeCallStreamRef.current?.getTracks().forEach((track) => track.stop());
+      activeCallStreamRef.current = null;
     };
   }, [joined]);
 
   const stopJoinedStream = () => {
     joined?.stream?.getTracks().forEach((track) => track.stop());
+    activeCallStreamRef.current?.getTracks().forEach((track) => track.stop());
+    activeCallStreamRef.current = null;
     setJoined(null);
   };
+
+  const handleCallStreamChange = useCallback((nextStream: MediaStream | null) => {
+    activeCallStreamRef.current = nextStream;
+  }, []);
 
   const navigate = (href: string) => {
     stopJoinedStream();
@@ -86,6 +95,10 @@ export default function App() {
   const roomId = parseRoomIdFromPath(path);
   const draft = roomId ? loadLobbyDraft(roomId) : null;
   const role: CallRole = draft?.role ?? "guest";
+  const accountName = user?.login?.trim() || null;
+  const initialDisplayName = draft?.displayName?.trim()
+    ? draft.displayName
+    : (accountName ?? "");
 
   const handleCreateMeeting = () => {
     const newId = createRoomId();
@@ -135,13 +148,15 @@ export default function App() {
             role={role}
             displayName={joined.displayName}
             stream={joined.stream}
+            onLocalStreamChange={handleCallStreamChange}
             onLeave={() => navigate("/")}
           />
         ) : (
           <LobbyScreen
             roomId={roomId}
             role={role}
-            initialDisplayName={draft?.displayName ?? ""}
+            initialDisplayName={initialDisplayName}
+            accountName={accountName}
             onDisplayNameChange={(displayName) =>
               saveLobbyDraft({ roomId, role, displayName })
             }

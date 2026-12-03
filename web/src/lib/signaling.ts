@@ -1,4 +1,5 @@
 import type { FreeAppStore, Room, RoomPeer } from "@freeappstore/sdk";
+import type { ConnectionLogger } from "./debugLog";
 
 /** FreeAppStore rooms reject messages larger than 4 KiB. */
 export const MAX_SIGNAL_BYTES = 4096;
@@ -60,6 +61,7 @@ export interface SignalingTransport {
   close(): void;
   readonly state: SignalingConnectionState;
   readonly failureKind?: SignalingFailureKind | null;
+  readonly transportLabel?: string;
 }
 
 export function isLoopbackHost(
@@ -196,7 +198,10 @@ export class SignalDecoder {
   private readonly pending = new Map<string, PendingChunks>();
   private readonly completed = new Map<string, ReturnType<typeof setTimeout>>();
 
-  constructor(private readonly ttlMs = CHUNK_TTL_MS) {}
+  constructor(
+    private readonly ttlMs = CHUNK_TTL_MS,
+    private readonly logger?: ConnectionLogger,
+  ) {}
 
   push(raw: unknown): SignalEnvelope[] {
     let value: unknown = raw;
@@ -204,16 +209,23 @@ export class SignalDecoder {
       try {
         value = JSON.parse(raw);
       } catch {
+        this.logger?.warn("signaling", "Dropped non-JSON signaling frame");
         return [];
       }
     }
 
     const envelope = readSignalEnvelope(value);
-    if (!envelope) return [];
+    if (!envelope) {
+      this.logger?.warn("signaling", "Dropped invalid signaling envelope");
+      return [];
+    }
     if (envelope.type !== "chunk") return [envelope];
 
     const chunk = readChunkPayload(envelope.payload);
-    if (!chunk) return [];
+    if (!chunk) {
+      this.logger?.warn("signaling", "Dropped malformed signaling chunk", `from=${envelope.from}`);
+      return [];
+    }
 
     const key = `${envelope.from}:${envelope.sessionId}:${chunk.id}`;
     if (this.completed.has(key)) return [];
@@ -225,13 +237,17 @@ export class SignalDecoder {
         parts: new Array<string | undefined>(chunk.total),
         received: 0,
         bytes: 0,
-        timer: setTimeout(() => this.pending.delete(key), this.ttlMs),
+        timer: setTimeout(() => {
+          this.pending.delete(key);
+          this.logger?.warn("signaling", "Chunked signaling message expired before completion", key);
+        }, this.ttlMs),
       };
       this.pending.set(key, pending);
     } else if (pending.total !== chunk.total) {
       // A conflicting total means the sequence is malformed.
       clearTimeout(pending.timer);
       this.pending.delete(key);
+      this.logger?.warn("signaling", "Dropped conflicting chunk sequence", key);
       return [];
     }
 
@@ -308,36 +324,68 @@ export class SessionTracker {
 /** Signaling transport backed by a FreeAppStore room. */
 export class FasRoomTransport implements SignalingTransport {
   private readonly room: Room;
-  private readonly decoder = new SignalDecoder();
+  private readonly decoder: SignalDecoder;
   private readonly envelopeListeners = new Set<(envelope: SignalEnvelope) => void>();
   private readonly peerListeners = new Set<(peers: RoomPeer[]) => void>();
   private readonly stateListeners = new Set<(state: SignalingConnectionState) => void>();
   private readonly unsubscribe: Array<() => void> = [];
+  private readonly logger?: ConnectionLogger;
   private currentState: SignalingConnectionState;
   private closed = false;
 
   constructor(
     room: Room,
     private readonly maxBytes = MAX_SIGNAL_BYTES,
+    logger?: ConnectionLogger,
   ) {
     this.room = room;
+    this.logger = logger;
+    this.decoder = new SignalDecoder(CHUNK_TTL_MS, logger);
     this.currentState = room.state;
+
+    if (logger && "debug" in room) {
+      (room as Room & { debug: boolean }).debug = true;
+    }
+
+    this.logger?.info(
+      "signaling",
+      `FasRoomTransport initialized (state=${this.currentState})`,
+    );
 
     this.unsubscribe.push(
       room.onMessage((message) => {
         for (const envelope of this.decoder.push(message.data)) {
+          this.logger?.info(
+            "signaling",
+            `← ${envelope.type}`,
+            `from=${envelope.from.slice(0, 8)} to=${envelope.to === "all" || envelope.to === "host" ? envelope.to : envelope.to.slice(0, 8)} via=fas-room`,
+          );
           for (const listener of this.envelopeListeners) listener(envelope);
         }
       }),
     );
     this.unsubscribe.push(
       room.onPeers((peers) => {
+        this.logger?.info(
+          "signaling",
+          `FAS room peers (${peers.length}): ${peers.map((p) => p.login).join(", ") || "none"}`,
+        );
         for (const listener of this.peerListeners) listener(peers);
       }),
     );
     this.unsubscribe.push(
       room.onConnectionState((state) => {
+        const prev = this.currentState;
         this.currentState = state;
+        if (prev !== state) {
+          const level = state === "error" ? "warn" : "info";
+          this.logger?.log(
+            level,
+            "signaling",
+            `FasRoom state: ${prev} → ${state}`,
+            `failureKind=${this.failureKind ?? "none"} denied=${String(this.room.denied)} reconnecting=${String(this.room.isReconnecting)}`,
+          );
+        }
         for (const listener of this.stateListeners) listener(state);
       }),
     );
@@ -345,6 +393,10 @@ export class FasRoomTransport implements SignalingTransport {
 
   get state(): SignalingConnectionState {
     return this.currentState;
+  }
+
+  get transportLabel(): string {
+    return "FreeAppStore room";
   }
 
   get failureKind(): SignalingFailureKind | null {
@@ -367,7 +419,21 @@ export class FasRoomTransport implements SignalingTransport {
 
   send(envelope: SignalEnvelope): void {
     if (this.closed) return;
-    for (const frame of encodeSignal(envelope, this.maxBytes)) {
+    if (this.currentState !== "open") {
+      this.logger?.warn(
+        "signaling",
+        `Skipped send ${envelope.type} while FasRoom state=${this.currentState}`,
+        `to=${envelope.to}`,
+      );
+      return;
+    }
+    const frames = encodeSignal(envelope, this.maxBytes);
+    this.logger?.info(
+      "signaling",
+      `→ ${envelope.type}`,
+      `to=${envelope.to === "all" || envelope.to === "host" ? envelope.to : envelope.to.slice(0, 8)} frames=${frames.length} bytes=${frames.reduce((sum, f) => sum + utf8Size(f), 0)} via=fas-room`,
+    );
+    for (const frame of frames) {
       this.room.send(frame);
     }
   }
@@ -407,6 +473,7 @@ export interface LocalDevRoomOptions {
   relayPath?: string;
   disableEventSource?: boolean;
   disableBroadcastChannel?: boolean;
+  logger?: ConnectionLogger;
 }
 
 /**
@@ -421,7 +488,8 @@ export class LocalDevRoomTransport implements SignalingTransport {
   private readonly maxBytes: number;
   private readonly relayPath: string;
   private readonly disableBroadcastChannel: boolean;
-  private readonly decoder = new SignalDecoder();
+  private readonly logger?: ConnectionLogger;
+  private readonly decoder: SignalDecoder;
   private readonly envelopeListeners = new Set<(envelope: SignalEnvelope) => void>();
   private readonly peerListeners = new Set<(peers: RoomPeer[]) => void>();
   private readonly stateListeners = new Set<(state: SignalingConnectionState) => void>();
@@ -439,6 +507,8 @@ export class LocalDevRoomTransport implements SignalingTransport {
     this.maxBytes = options.maxBytes ?? MAX_SIGNAL_BYTES;
     this.relayPath = options.relayPath ?? "/__local-rooms";
     this.disableBroadcastChannel = options.disableBroadcastChannel ?? false;
+    this.logger = options.logger;
+    this.decoder = new SignalDecoder(CHUNK_TTL_MS, options.logger);
 
     if (!options.disableEventSource && typeof EventSource !== "undefined") {
       this.startEventSource();
@@ -451,18 +521,43 @@ export class LocalDevRoomTransport implements SignalingTransport {
     return this.currentState;
   }
 
+  get transportLabel(): string {
+    return this.mode === "broadcast"
+      ? "Local BroadcastChannel"
+      : "Local Vite SSE relay";
+  }
+
   get failureKind(): SignalingFailureKind | null {
     return this.currentState === "error" ? "disconnected" : null;
   }
 
   send(envelope: SignalEnvelope): void {
-    if (this.closed || this.currentState !== "open") return;
+    if (this.closed || this.currentState !== "open") {
+      if (!this.closed) {
+        this.logger?.warn(
+          "signaling",
+          `Dropped local send ${envelope.type} while state=${this.currentState}`,
+        );
+      }
+      return;
+    }
     const frames = encodeSignal(envelope, this.maxBytes);
+    this.logger?.info(
+      "signaling",
+      `→ ${envelope.type}`,
+      `to=${envelope.to === "all" || envelope.to === "host" ? envelope.to : envelope.to.slice(0, 8)} frames=${frames.length} via=${this.mode ?? "local"}`,
+    );
     if (this.mode === "sse") {
       for (const frame of frames) {
         this.sendQueue = this.sendQueue
           .then(() => this.postFrame(frame))
-          .catch(() => {});
+          .catch((error) => {
+            this.logger?.error(
+              "signaling",
+              "Local SSE POST failed",
+              error instanceof Error ? error.message : String(error),
+            );
+          });
       }
       return;
     }
@@ -513,10 +608,13 @@ export class LocalDevRoomTransport implements SignalingTransport {
     this.eventSource = es;
     let openedOnce = false;
 
+    this.logger?.info("signaling", `Opening local SSE relay (${this.relayPath})`, `client=${this.clientId.slice(0, 8)}`);
+
     es.onopen = () => {
       if (this.closed || this.eventSource !== es) return;
       openedOnce = true;
       this.mode = "sse";
+      this.logger?.info("signaling", "Local SSE relay open");
       this.setState("open");
     };
 
@@ -526,6 +624,7 @@ export class LocalDevRoomTransport implements SignalingTransport {
       try {
         frame = JSON.parse(String(event.data));
       } catch {
+        this.logger?.warn("signaling", "Invalid JSON from local SSE relay");
         return;
       }
       this.deliverRaw(frame);
@@ -535,13 +634,17 @@ export class LocalDevRoomTransport implements SignalingTransport {
       if (this.closed || this.eventSource !== es) return;
       if (!openedOnce) {
         // Static servers / `vite preview` don't serve `/__local-rooms`.
+        this.logger?.warn("signaling", "Local SSE relay unavailable; falling back to BroadcastChannel");
         es.close();
         this.eventSource = null;
         this.startBroadcastChannel();
         return;
       }
       if (es.readyState === EventSource.CLOSED) {
+        this.logger?.error("signaling", "Local SSE relay closed unexpectedly");
         this.setState("error");
+      } else {
+        this.logger?.warn("signaling", "Local SSE relay reconnecting");
       }
     };
   }
@@ -549,6 +652,7 @@ export class LocalDevRoomTransport implements SignalingTransport {
   private startBroadcastChannel(): void {
     if (this.closed) return;
     if (this.disableBroadcastChannel || typeof BroadcastChannel === "undefined") {
+      this.logger?.error("signaling", "BroadcastChannel unavailable for local signaling");
       this.setState("error");
       return;
     }
@@ -560,6 +664,7 @@ export class LocalDevRoomTransport implements SignalingTransport {
       this.deliverRaw(event.data);
     };
     this.mode = "broadcast";
+    this.logger?.info("signaling", "Local BroadcastChannel signaling open");
     this.setState("open");
   }
 
@@ -575,12 +680,18 @@ export class LocalDevRoomTransport implements SignalingTransport {
       keepalive: true,
     });
     if (!res.ok && !this.closed) {
+      this.logger?.error("signaling", `Local SSE POST returned HTTP ${res.status}`);
       this.setState("error");
     }
   }
 
   private deliverRaw(raw: unknown): void {
     for (const envelope of this.decoder.push(raw)) {
+      this.logger?.info(
+        "signaling",
+        `← ${envelope.type}`,
+        `from=${envelope.from.slice(0, 8)} to=${envelope.to === "all" || envelope.to === "host" ? envelope.to : envelope.to.slice(0, 8)} via=${this.mode ?? "local"}`,
+      );
       for (const listener of this.envelopeListeners) listener(envelope);
     }
   }
@@ -600,6 +711,7 @@ export interface FallbackSignalingOptions {
     state: SignalingConnectionState,
   ) => boolean;
   onFallback?: () => void;
+  logger?: ConnectionLogger;
 }
 
 /**
@@ -614,6 +726,7 @@ export class FallbackSignalingTransport implements SignalingTransport {
     state: SignalingConnectionState,
   ) => boolean;
   private readonly onFallback?: () => void;
+  private readonly logger?: ConnectionLogger;
 
   private readonly envelopeListeners = new Set<(envelope: SignalEnvelope) => void>();
   private readonly peerListeners = new Set<(peers: RoomPeer[]) => void>();
@@ -633,6 +746,7 @@ export class FallbackSignalingTransport implements SignalingTransport {
       ((transport, state) =>
         state === "error" && transport.failureKind === "unpublished");
     this.onFallback = options.onFallback;
+    this.logger = options.logger;
     this.currentState = this.active.state;
     if (this.currentState === "open") this.everOpened = true;
     this.attach(this.active, false);
@@ -644,6 +758,10 @@ export class FallbackSignalingTransport implements SignalingTransport {
 
   get failureKind(): SignalingFailureKind | null {
     return this.active.failureKind ?? null;
+  }
+
+  get transportLabel(): string {
+    return this.active.transportLabel ?? (this.usingFallback ? "Local dev relay" : "FreeAppStore room");
   }
 
   send(envelope: SignalEnvelope): void {
@@ -722,6 +840,11 @@ export class FallbackSignalingTransport implements SignalingTransport {
     if (this.closed || this.usingFallback) return;
     this.usingFallback = true;
     const failedPrimary = this.active;
+    this.logger?.warn(
+      "signaling",
+      "Primary FreeAppStore room unavailable; switching to local dev signaling relay",
+      `failureKind=${failedPrimary.failureKind ?? "unknown"}`,
+    );
     this.detachActive();
     failedPrimary.close();
 
@@ -734,6 +857,7 @@ export class FallbackSignalingTransport implements SignalingTransport {
 
 export interface RoomSignalingOptions {
   onLocalFallback?: () => void;
+  logger?: ConnectionLogger;
 }
 
 /**
@@ -746,12 +870,21 @@ export function createRoomSignalingTransport(
   roomId: string,
   options: RoomSignalingOptions = {},
 ): SignalingTransport {
-  const primary = new FasRoomTransport(app.rooms.join(roomId));
-  if (!isLoopbackHost()) return primary;
+  const logger = options.logger;
+  const host = typeof window !== "undefined" ? window.location.hostname : "";
+  const loopback = isLoopbackHost(host);
+  logger?.info(
+    "signaling",
+    `Joining room ${roomId.slice(0, 8)}…`,
+    `host=${host || "unknown"} loopback=${String(loopback)} signedIn=${String(Boolean(app.auth.token))}`,
+  );
+  const primary = new FasRoomTransport(app.rooms.join(roomId), MAX_SIGNAL_BYTES, logger);
+  if (!loopback) return primary;
 
   return new FallbackSignalingTransport({
     primary,
-    createFallback: () => new LocalDevRoomTransport(roomId),
+    createFallback: () => new LocalDevRoomTransport(roomId, { logger }),
     onFallback: options.onLocalFallback,
+    logger,
   });
 }

@@ -115,8 +115,13 @@ export function useLocalMedia(): UseLocalMediaResult {
     try {
       const devices = await navigator.mediaDevices.enumerateDevices();
       if (!mountedRef.current) return;
-      setAudioDevices(devices.filter((device) => device.kind === "audioinput"));
-      setVideoDevices(devices.filter((device) => device.kind === "videoinput"));
+      const audioTracks = devices.filter((device) => device.kind === "audioinput");
+      const videoTracks = devices.filter((device) => device.kind === "videoinput");
+      console.info(
+        `[group-meetings][media] enumerated devices: audio=${audioTracks.length}, video=${videoTracks.length}`,
+      );
+      setAudioDevices(audioTracks);
+      setVideoDevices(videoTracks);
     } catch {
       // Device labels and lists are an enhancement; the preview still works.
     }
@@ -187,6 +192,10 @@ export function useLocalMedia(): UseLocalMediaResult {
       }
     } catch (error) {
       audioFailure = mapMediaError(error);
+      console.warn(
+        `[group-meetings][media] audio access failed: ${audioFailure.code}`,
+        error,
+      );
     }
 
     try {
@@ -202,6 +211,10 @@ export function useLocalMedia(): UseLocalMediaResult {
       }
     } catch (error) {
       videoFailure = mapMediaError(error);
+      console.warn(
+        `[group-meetings][media] video access failed: ${videoFailure.code}`,
+        error,
+      );
     }
 
     const stale = !mountedRef.current || seq !== requestSeqRef.current;

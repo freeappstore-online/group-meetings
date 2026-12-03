@@ -1,21 +1,32 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { pwa } from "../fas-capabilities/pwa";
 import { Icon, type IconName } from "./icons";
+import {
+  type ConnectionLogEntry,
+  ConnectionLogger,
+} from "../lib/debugLog";
 import { fas } from "../lib/fas";
-import { buildInviteUrl, createRoomId, type CallRole } from "../lib/invite";
-import { createRoomSignalingTransport } from "../lib/signaling";
+import {
+  type CallRole,
+  buildInviteUrl,
+  createRoomId,
+  getOrCreateTabParticipantId,
+} from "../lib/invite";
 import {
   type CallSnapshot,
   type CallStatus,
+  type RemoteParticipantSnapshot,
+  MAX_PARTICIPANTS,
   PeerCallManager,
 } from "../lib/peerCallManager";
+import { createRoomSignalingTransport } from "../lib/signaling";
 
 const STATUS_LABEL: Record<CallStatus, string> = {
   idle: "Starting",
-  waiting: "Waiting for someone",
+  waiting: "Waiting for others",
   connecting: "Connecting",
   connected: "Connected",
-  "peer-left": "Other person left",
+  "peer-left": "Someone left",
   "room-full": "Meeting full",
   "signaling-error": "Connection problem",
   "media-error": "Device problem",
@@ -44,11 +55,15 @@ function initialSnapshot(role: CallRole): CallSnapshot {
   return {
     status: "connecting",
     message: null,
+    participants: [],
     remoteName: null,
     remoteStream: null,
     muted: true,
     cameraOff: true,
     role,
+    maxParticipants: MAX_PARTICIPANTS,
+    transportLabel: "Connecting",
+    transportState: "connecting",
   };
 }
 
@@ -62,37 +77,43 @@ function initials(name: string | null): string {
     .join("");
 }
 
+function formatLogTime(at: number): string {
+  const date = new Date(at);
+  return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}:${String(date.getSeconds()).padStart(2, "0")}.${String(date.getMilliseconds()).padStart(3, "0")}`;
+}
+
 function placeholderCopy(
   status: CallStatus,
   remoteName: string | null,
   message: string | null,
+  maxParticipants: number,
 ): { title: string; body: string } {
-  const other = remoteName ?? "the other person";
+  const other = remoteName ?? "participants";
   switch (status) {
     case "waiting":
       return {
-        title: "Waiting for someone to join",
-        body: "Share the invite link. This room has space for one more person.",
+        title: "Waiting for others to join",
+        body: `Share the invite link. Up to ${maxParticipants} people can join this room.`,
       };
     case "connecting":
       return {
         title: `Connecting to ${other}`,
-        body: "Setting up a direct, encrypted media connection.",
+        body: "Setting up direct, encrypted media connections.",
       };
     case "connected":
       return {
         title: "Connected",
-        body: "Video will appear when the other person turns on their camera.",
+        body: "Video will appear when participants turn on their cameras.",
       };
     case "peer-left":
       return {
-        title: "The other person left",
+        title: "Everyone else left",
         body: "You can stay in the room in case they rejoin.",
       };
     case "room-full":
       return {
         title: "This meeting is full",
-        body: message ?? "Two people are already in this meeting.",
+        body: message ?? `Up to ${maxParticipants} people are already in this meeting.`,
       };
     case "signaling-error":
       return {
@@ -133,17 +154,31 @@ export function CallStage({
   onLeave,
 }: CallStageProps) {
   const [snapshot, setSnapshot] = useState<CallSnapshot>(() => initialSnapshot(role));
-  const [needsTap, setNeedsTap] = useState(false);
   const [copyState, setCopyState] = useState<"idle" | "copied" | "error">("idle");
   const [peerLeftDismissed, setPeerLeftDismissed] = useState(false);
   const [usingLocalRelay, setUsingLocalRelay] = useState(false);
+  const [logsOpen, setLogsOpen] = useState(false);
+  const [logsCopied, setLogsCopied] = useState(false);
+  const [logEntries, setLogEntries] = useState<readonly ConnectionLogEntry[]>([]);
+  const logger = useMemo(() => new ConnectionLogger(), []);
+  const participantId = useMemo(() => getOrCreateTabParticipantId(roomId), [roomId]);
+  const [sessionId, setSessionId] = useState(() => createRoomId());
   const managerRef = useRef<PeerCallManager | null>(null);
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
-  const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
+
+  useEffect(() => {
+    setLogEntries([...logger.getEntries()]);
+    return logger.subscribe(() => {
+      setLogEntries([...logger.getEntries()]);
+    });
+  }, [logger]);
 
   useEffect(() => {
     setUsingLocalRelay(false);
-    const manager = createManager();
+    const currentSessionId = createRoomId();
+    setSessionId(currentSessionId);
+
+    const manager = createManager(currentSessionId);
     if (!manager) {
       setSnapshot({
         ...initialSnapshot(role),
@@ -164,57 +199,40 @@ export function CallStage({
       if (managerRef.current === manager) managerRef.current = null;
     };
 
-    function createManager(): PeerCallManager | null {
+    function createManager(currentSession: string): PeerCallManager | null {
       try {
         const transport = createRoomSignalingTransport(fas, roomId, {
+          logger,
           onLocalFallback: () => setUsingLocalRelay(true),
         });
         return new PeerCallManager({
           transport,
           role,
-          participantId: createRoomId(),
-          sessionId: createRoomId(),
+          participantId,
+          sessionId: currentSession,
           displayName,
           localStream: stream,
+          maxParticipants: MAX_PARTICIPANTS,
+          logger,
         });
-      } catch {
+      } catch (error) {
+        logger.error(
+          "signaling",
+          "Failed creating signaling transport / PeerCallManager",
+          error instanceof Error ? error.message : String(error),
+        );
         return null;
       }
     }
-  }, [displayName, role, roomId, stream]);
+  }, [displayName, logger, participantId, role, roomId, stream]);
 
   useEffect(() => {
-    // The call owns an active media session, so a PWA update must wait until
-    // the person has left instead of reloading the page mid-call.
     return pwa.addBusyGuard(() => true);
   }, []);
 
   useEffect(() => {
     if (localVideoRef.current) localVideoRef.current.srcObject = stream;
   }, [stream]);
-
-  useEffect(() => {
-    const video = remoteVideoRef.current;
-    if (!video) return;
-    video.srcObject = snapshot.remoteStream;
-    if (!snapshot.remoteStream) {
-      setNeedsTap(false);
-      return;
-    }
-
-    let cancelled = false;
-    void video
-      .play()
-      .then(() => {
-        if (!cancelled) setNeedsTap(false);
-      })
-      .catch(() => {
-        if (!cancelled) setNeedsTap(true);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [snapshot.remoteStream]);
 
   useEffect(() => {
     if (snapshot.status !== "peer-left") setPeerLeftDismissed(false);
@@ -226,6 +244,12 @@ export function CallStage({
     return () => window.clearTimeout(timer);
   }, [copyState]);
 
+  useEffect(() => {
+    if (!logsCopied) return;
+    const timer = window.setTimeout(() => setLogsCopied(false), 2000);
+    return () => window.clearTimeout(timer);
+  }, [logsCopied]);
+
   const copyInvite = async () => {
     try {
       if (!navigator.clipboard?.writeText) throw new Error("Clipboard unavailable");
@@ -236,13 +260,14 @@ export function CallStage({
     }
   };
 
-  const retryRemotePlay = () => {
-    const video = remoteVideoRef.current;
-    if (!video) return;
-    void video
-      .play()
-      .then(() => setNeedsTap(false))
-      .catch(() => setNeedsTap(true));
+  const copyLogs = async () => {
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error("Clipboard unavailable");
+      await navigator.clipboard.writeText(logger.formatText());
+      setLogsCopied(true);
+    } catch {
+      setLogsCopied(false);
+    }
   };
 
   const handleLeave = () => {
@@ -254,7 +279,6 @@ export function CallStage({
 
   const hasLocalAudio = (stream?.getAudioTracks().length ?? 0) > 0;
   const hasLocalVideo = (stream?.getVideoTracks().length ?? 0) > 0;
-  const hasRemoteVideo = (snapshot.remoteStream?.getVideoTracks().length ?? 0) > 0;
   const mediaWarning = !hasLocalAudio && !hasLocalVideo
     ? "No camera or microphone is available. You can still stay in the call and listen."
     : !hasLocalAudio
@@ -262,13 +286,21 @@ export function CallStage({
       : !hasLocalVideo
         ? "No camera is available. You can still use your microphone."
         : null;
-  const remoteLabel = snapshot.remoteName ?? (role === "host" ? "Your guest" : "The host");
   const copyLabel =
     copyState === "copied" ? "Copied" : copyState === "error" ? "Copy failed" : "Copy invite";
   const showTerminalOverlay =
     TERMINAL_STATUSES.has(snapshot.status) ||
     (snapshot.status === "peer-left" && !peerLeftDismissed);
-  const placeholder = placeholderCopy(snapshot.status, snapshot.remoteName, snapshot.message);
+  const placeholder = placeholderCopy(
+    snapshot.status,
+    snapshot.remoteName,
+    snapshot.message,
+    snapshot.maxParticipants,
+  );
+  const participantCount = snapshot.participants.length + 1;
+  const errorOrWarnCount = logEntries.filter(
+    (entry) => entry.level === "error" || entry.level === "warn",
+  ).length;
 
   return (
     <main className="mx-auto w-full max-w-7xl px-3 pb-16 pt-4 sm:px-6 sm:pb-20 sm:pt-6">
@@ -282,7 +314,8 @@ export function CallStage({
               {displayName}’s meeting
             </h1>
             <p className="mt-0.5 truncate text-xs text-neutral-400">
-              Room {roomId.slice(0, 8)} · {role === "host" ? "Host" : "Guest"}
+              Room {roomId.slice(0, 8)} · {role === "host" ? "Host" : "Guest"} ·{" "}
+              {participantCount}/{snapshot.maxParticipants} in room
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -326,34 +359,27 @@ export function CallStage({
           </p>
         ) : null}
 
-        <div className="relative mt-3 min-h-[340px] max-h-[55dvh] w-full overflow-hidden rounded-xl border border-white/10 bg-neutral-900 sm:aspect-video sm:min-h-0">
-          {snapshot.remoteStream ? (
-            <>
-              <video
-                ref={remoteVideoRef}
-                autoPlay
-                playsInline
-                aria-label={`${remoteLabel}’s video`}
-                className={`h-full w-full object-cover ${hasRemoteVideo ? "" : "opacity-0"}`}
-              />
-              {!hasRemoteVideo ? (
-                <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-[radial-gradient(circle_at_center,#1f2937,#111827)] text-center">
-                  <span className="flex h-20 w-20 items-center justify-center rounded-full bg-white/10 text-xl font-semibold text-white">
-                    {initials(snapshot.remoteName)}
-                  </span>
-                  <p className="text-sm font-medium text-neutral-200">{remoteLabel}</p>
-                  <p className="text-xs text-neutral-400">Camera is off</p>
-                </div>
-              ) : (
-                <span className="absolute bottom-2 left-2 rounded bg-black/55 px-2 py-1 text-[11px] font-medium text-white">
-                  {remoteLabel}
-                </span>
-              )}
-            </>
+        <div className="relative mt-3 min-h-[340px] w-full overflow-hidden rounded-xl border border-white/10 bg-neutral-900 p-2 sm:min-h-[380px] sm:p-3">
+          {snapshot.participants.length > 0 ? (
+            <div
+              className={`grid h-full gap-2 sm:gap-3 ${
+                snapshot.participants.length === 1
+                  ? "grid-cols-1"
+                  : "grid-cols-1 sm:grid-cols-2"
+              }`}
+            >
+              {snapshot.participants.map((participant) => (
+                <RemoteTile
+                  key={participant.participantId}
+                  participant={participant}
+                  single={snapshot.participants.length === 1}
+                />
+              ))}
+            </div>
           ) : (
-            <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-[radial-gradient(circle_at_center,#1f2937,#111827)] px-4 text-center">
+            <div className="flex min-h-[320px] flex-col items-center justify-center gap-3 rounded-lg bg-[radial-gradient(circle_at_center,#1f2937,#111827)] px-4 text-center sm:min-h-[360px]">
               <span className="relative flex h-20 w-20 items-center justify-center rounded-full bg-white/10 text-xl font-semibold text-white">
-                {initials(snapshot.remoteName)}
+                {initials(displayName)}
                 {snapshot.status === "waiting" ? (
                   <span className="absolute -bottom-0.5 -right-0.5 h-4 w-4 animate-pulse rounded-full bg-amber-400 ring-4 ring-neutral-900" />
                 ) : null}
@@ -379,7 +405,7 @@ export function CallStage({
             </div>
           )}
 
-          <div className="absolute bottom-2 right-2 z-10 w-24 overflow-hidden rounded-lg border border-white/20 bg-neutral-800 shadow-lg sm:bottom-4 sm:right-4 sm:w-44">
+          <div className="absolute bottom-3 right-3 z-10 w-24 overflow-hidden rounded-lg border border-white/20 bg-neutral-800 shadow-lg sm:bottom-5 sm:right-5 sm:w-40">
             <div className="relative aspect-video">
               <video
                 ref={localVideoRef}
@@ -393,7 +419,7 @@ export function CallStage({
               />
               {snapshot.cameraOff || !hasLocalVideo ? (
                 <div className="absolute inset-0 flex items-center justify-center bg-neutral-800">
-                  <span className="flex h-9 w-9 items-center justify-center rounded-full bg-white/10 text-xs font-semibold text-white sm:h-12 sm:w-12 sm:text-sm">
+                  <span className="flex h-9 w-9 items-center justify-center rounded-full bg-white/10 text-xs font-semibold text-white sm:h-11 sm:w-11 sm:text-sm">
                     {initials(displayName)}
                   </span>
                 </div>
@@ -410,25 +436,12 @@ export function CallStage({
             </div>
           </div>
 
-          {needsTap && snapshot.remoteStream ? (
-            <button
-              type="button"
-              onClick={retryRemotePlay}
-              className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 bg-neutral-950/70 text-sm font-semibold text-white backdrop-blur-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-white"
-              aria-label="Play the other person’s audio and video"
-            >
-              <span className="flex h-12 w-12 items-center justify-center rounded-full bg-white/15">
-                <Icon name="video" size={22} />
-              </span>
-              Tap to play
-            </button>
-          ) : null}
-
           {showTerminalOverlay ? (
             <TerminalOverlay
               status={snapshot.status}
               message={snapshot.message}
               role={role}
+              maxParticipants={snapshot.maxParticipants}
               onLeave={handleLeave}
               onStay={() => setPeerLeftDismissed(true)}
             />
@@ -438,18 +451,18 @@ export function CallStage({
         <div className="mt-3 flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-[11px] text-neutral-400">
           <p>
             {snapshot.status === "connected"
-              ? `Connected with ${snapshot.remoteName ?? "the other person"}`
+              ? `Connected with ${snapshot.remoteName ?? "participants"}`
               : "Media travels directly between participants; the room carries setup messages only."}
           </p>
           <p>
             {usingLocalRelay
-              ? "Local dev relay · Two people per meeting · STUN only"
-              : "Two people per meeting · STUN only"}
+              ? `Local dev relay · Up to ${snapshot.maxParticipants} people · STUN only`
+              : `${snapshot.transportLabel} · Up to ${snapshot.maxParticipants} people · STUN only`}
           </p>
         </div>
 
         <div className="mt-3 rounded-2xl border border-white/10 bg-neutral-900/85 p-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] shadow-lg backdrop-blur">
-          <div className="mx-auto flex w-full max-w-md items-stretch justify-center gap-1 sm:max-w-none sm:gap-2">
+          <div className="mx-auto flex w-full max-w-lg items-stretch justify-center gap-1 sm:max-w-none sm:gap-2">
             <ControlButton
               icon={snapshot.muted ? "mic-off" : "mic"}
               label="Mic"
@@ -473,6 +486,13 @@ export function CallStage({
               onClick={() => void copyInvite()}
             />
             <ControlButton
+              icon="terminal"
+              label={errorOrWarnCount > 0 ? `Logs (${errorOrWarnCount})` : "Logs"}
+              ariaLabel={logsOpen ? "Hide connection logs" : "Show connection logs"}
+              pressed={logsOpen}
+              onClick={() => setLogsOpen((prev) => !prev)}
+            />
+            <ControlButton
               icon="phone-off"
               label="Leave"
               ariaLabel="Leave the meeting"
@@ -481,8 +501,187 @@ export function CallStage({
             />
           </div>
         </div>
+
+        {logsOpen ? (
+          <section
+            aria-label="Connection debug logs"
+            className="mt-3 rounded-xl border border-white/10 bg-neutral-950/90 p-3 text-xs text-neutral-200"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-2">
+              <div className="min-w-0">
+                <p className="font-semibold text-white">Connection debug logs</p>
+                <p className="truncate font-mono text-[11px] text-neutral-400">
+                  transport={snapshot.transportLabel} ({snapshot.transportState}) · self={participantId.slice(0, 8)} · session={sessionId.slice(0, 8)}
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void copyLogs()}
+                  className="rounded-md border border-white/15 bg-white/5 px-2.5 py-1 text-[11px] font-medium text-neutral-200 hover:bg-white/10"
+                >
+                  {logsCopied ? "Copied" : "Copy logs"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => logger.clear()}
+                  className="rounded-md border border-white/15 bg-white/5 px-2.5 py-1 text-[11px] font-medium text-neutral-200 hover:bg-white/10"
+                >
+                  Clear
+                </button>
+              </div>
+            </div>
+            <div className="mt-2 max-h-56 overflow-y-auto font-mono text-[11px] leading-relaxed">
+              {logEntries.length === 0 ? (
+                <p className="py-3 text-center text-neutral-500">No connection events logged yet.</p>
+              ) : (
+                logEntries.map((entry) => (
+                  <div
+                    key={entry.id}
+                    className={`border-b border-white/5 py-1 last:border-b-0 ${
+                      entry.level === "error"
+                        ? "text-red-300"
+                        : entry.level === "warn"
+                          ? "text-amber-300"
+                          : "text-neutral-300"
+                    }`}
+                  >
+                    <span className="text-neutral-500">{formatLogTime(entry.at)}</span>{" "}
+                    <span className="rounded bg-white/10 px-1 py-0.5 text-[10px] text-sky-300">
+                      {entry.scope}
+                    </span>{" "}
+                    <span>{entry.message}</span>
+                    {entry.details ? (
+                      <span className="text-neutral-400"> · {entry.details}</span>
+                    ) : null}
+                  </div>
+                ))
+              )}
+            </div>
+          </section>
+        ) : null}
       </section>
     </main>
+  );
+}
+
+function RemoteTile({
+  participant,
+  single,
+}: {
+  participant: RemoteParticipantSnapshot;
+  single: boolean;
+}) {
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const [needsTap, setNeedsTap] = useState(false);
+
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    video.srcObject = participant.stream;
+    if (!participant.stream) {
+      setNeedsTap(false);
+      return;
+    }
+
+    let cancelled = false;
+    void video
+      .play()
+      .then(() => {
+        if (!cancelled) setNeedsTap(false);
+      })
+      .catch(() => {
+        if (!cancelled) setNeedsTap(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [participant.stream]);
+
+  const retryPlay = () => {
+    const video = videoRef.current;
+    if (!video) return;
+    void video
+      .play()
+      .then(() => setNeedsTap(false))
+      .catch(() => setNeedsTap(true));
+  };
+
+  const stateDot =
+    participant.connectionState === "connected"
+      ? "bg-emerald-400"
+      : participant.connectionState === "failed"
+        ? "bg-red-400"
+        : "bg-sky-400";
+
+  return (
+    <div
+      className={`relative overflow-hidden rounded-xl border border-white/10 bg-neutral-950 ${
+        single ? "aspect-video min-h-[300px]" : "aspect-video min-h-[180px]"
+      }`}
+    >
+      {participant.stream ? (
+        <>
+          <video
+            ref={videoRef}
+            autoPlay
+            playsInline
+            aria-label={`${participant.displayName}’s video`}
+            className={`h-full w-full object-cover ${
+              participant.hasVideo ? "" : "opacity-0"
+            }`}
+          />
+          {!participant.hasVideo ? (
+            <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-[radial-gradient(circle_at_center,#1f2937,#111827)] text-center">
+              <span className="flex h-16 w-16 items-center justify-center rounded-full bg-white/10 text-lg font-semibold text-white">
+                {initials(participant.displayName)}
+              </span>
+              <p className="text-sm font-medium text-neutral-200">
+                {participant.displayName}
+              </p>
+              <p className="text-xs text-neutral-400">
+                {participant.connectionState === "connected"
+                  ? "Camera is off"
+                  : `Media ${participant.connectionState}…`}
+              </p>
+            </div>
+          ) : null}
+        </>
+      ) : (
+        <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-[radial-gradient(circle_at_center,#1f2937,#111827)] text-center">
+          <span className="flex h-16 w-16 items-center justify-center rounded-full bg-white/10 text-lg font-semibold text-white">
+            {initials(participant.displayName)}
+          </span>
+          <p className="text-sm font-medium text-neutral-200">
+            {participant.displayName}
+          </p>
+          <p className="text-xs text-neutral-400">
+            {participant.connectionState === "failed"
+              ? "Connection failed"
+              : "Connecting media…"}
+          </p>
+        </div>
+      )}
+
+      <span className="absolute bottom-2 left-2 inline-flex items-center gap-1.5 rounded bg-black/60 px-2 py-1 text-[11px] font-medium text-white backdrop-blur-sm">
+        <span className={`h-1.5 w-1.5 rounded-full ${stateDot}`} />
+        {participant.displayName}
+      </span>
+
+      {needsTap && participant.stream ? (
+        <button
+          type="button"
+          onClick={retryPlay}
+          className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 bg-neutral-950/70 text-sm font-semibold text-white backdrop-blur-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-white"
+          aria-label={`Play ${participant.displayName}’s audio and video`}
+        >
+          <span className="flex h-12 w-12 items-center justify-center rounded-full bg-white/15">
+            <Icon name="video" size={22} />
+          </span>
+          Tap to play
+        </button>
+      ) : null}
+    </div>
   );
 }
 
@@ -528,6 +727,7 @@ interface TerminalOverlayProps {
   status: CallStatus;
   message: string | null;
   role: CallRole;
+  maxParticipants: number;
   onLeave: () => void;
   onStay: () => void;
 }
@@ -536,6 +736,7 @@ function TerminalOverlay({
   status,
   message,
   role,
+  maxParticipants,
   onLeave,
   onStay,
 }: TerminalOverlayProps) {
@@ -544,7 +745,9 @@ function TerminalOverlay({
       ? {
           icon: "users" as const,
           title: "This meeting is full",
-          body: message ?? "Two people are already in this meeting. Ask the host for another time.",
+          body:
+            message ??
+            `Up to ${maxParticipants} people are already in this meeting. Ask the host for another time.`,
         }
       : status === "signaling-error"
         ? {
@@ -555,11 +758,11 @@ function TerminalOverlay({
         : status === "peer-left"
           ? {
               icon: "users" as const,
-              title: "The other person left",
+              title: "Everyone else left",
               body:
                 role === "host"
                   ? "You can stay in the room in case they rejoin, or leave the meeting."
-                  : "Leave the meeting and open the invite again to retry.",
+                  : "You can wait for someone to rejoin, or leave the meeting.",
             }
           : {
               icon: "phone-off" as const,
@@ -585,7 +788,7 @@ function TerminalOverlay({
               Try again
             </button>
           ) : null}
-          {status === "peer-left" && role === "host" ? (
+          {status === "peer-left" ? (
             <button
               type="button"
               onClick={onStay}

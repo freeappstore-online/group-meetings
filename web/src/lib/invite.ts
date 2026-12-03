@@ -7,12 +7,30 @@ export interface LobbyDraft {
 }
 
 const DRAFT_KEY = "group-meetings:lobby-draft";
+const PARTICIPANT_KEY_PREFIX = "group-meetings:participant:";
 
 /** Generates a 16-byte URL-safe random room ID (128 bits of entropy). */
 export function createRoomId(): string {
   const bytes = new Uint8Array(16);
   crypto.getRandomValues(bytes);
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/**
+ * Returns a stable per-tab participant ID for a room so refreshes reuse the
+ * same participant identity (while sessionId changes per mount/reload).
+ */
+export function getOrCreateTabParticipantId(roomId: string): string {
+  const key = `${PARTICIPANT_KEY_PREFIX}${roomId}`;
+  try {
+    const existing = sessionStorage.getItem(key);
+    if (existing && /^[a-f0-9]{16,64}$/.test(existing)) return existing;
+    const created = createRoomId();
+    sessionStorage.setItem(key, created);
+    return created;
+  } catch {
+    return createRoomId();
+  }
 }
 
 /** Extracts the room ID from `/room/<id>` or returns null if not on a room route. */

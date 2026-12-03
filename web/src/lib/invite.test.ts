@@ -4,6 +4,7 @@ import {
   buildInviteUrl,
   createRoomId,
   extractRoomId,
+  getOrCreateTabParticipantId,
   loadLobbyDraft,
   parseRoomIdFromPath,
   saveLobbyDraft,
@@ -66,5 +67,13 @@ describe("lobby draft restoration", () => {
 
     sessionStorage.setItem("group-meetings:lobby-draft", "{not json");
     expect(loadLobbyDraft("abcdef1234567890")).toBeNull();
+  });
+
+  it("persists a stable per-tab participantId per room", () => {
+    const first = getOrCreateTabParticipantId("abcdef1234567890");
+    const second = getOrCreateTabParticipantId("abcdef1234567890");
+    const otherRoom = getOrCreateTabParticipantId("1234567890abcdef");
+    expect(first).toBe(second);
+    expect(first).not.toBe(otherRoom);
   });
 });

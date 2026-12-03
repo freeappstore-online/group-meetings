@@ -534,7 +534,7 @@ describe("PeerCallManager", () => {
     expect(logger.getEntries().some((e) => e.message.includes("ICE restart"))).toBe(true);
   });
 
-  it("toggles microphone and camera tracks", () => {
+  it("toggles microphone and camera tracks", async () => {
     const transport = new MockSignalingTransport();
     const media = makeStream(false, false);
     const manager = makeManager(
@@ -550,13 +550,106 @@ describe("PeerCallManager", () => {
     expect(manager.getSnapshot().muted).toBe(true);
     expect(manager.getSnapshot().cameraOff).toBe(true);
 
-    expect(manager.toggleMic()).toBe(false);
+    expect(await manager.toggleMic()).toBe(false);
     expect(media.audio.enabled).toBe(true);
     expect(manager.getSnapshot().muted).toBe(false);
 
-    expect(manager.toggleCamera()).toBe(false);
+    expect(await manager.toggleCamera()).toBe(false);
     expect(media.video.enabled).toBe(true);
     expect(manager.getSnapshot().cameraOff).toBe(false);
+  });
+
+  it("requests mic and camera permission in-call when joining without devices", async () => {
+    const hostTransport = new MockSignalingTransport();
+    const guestTransport = new MockSignalingTransport();
+    hostTransport.connect(guestTransport);
+
+    const hostPcs: FakePeerConnection[] = [];
+    const requested: Array<"audio" | "video"> = [];
+    const fakeAudio = makeStream().audio;
+    const fakeVideo = makeStream().video;
+
+    const host = makeManager(
+      "host",
+      hostTransport,
+      "a-host",
+      "host-s",
+      "Host",
+      null,
+      hostPcs,
+      undefined,
+      {
+        requestMediaTrack: async (kind) => {
+          requested.push(kind);
+          return kind === "audio" ? fakeAudio : fakeVideo;
+        },
+      },
+    );
+    const guest = makeManager(
+      "guest",
+      guestTransport,
+      "b-guest",
+      "guest-s",
+      "Guest",
+      null,
+      [],
+    );
+
+    host.start();
+    guest.start();
+    await flush();
+
+    expect(hostPcs[0].transceivers.map((t) => t.direction)).toEqual([
+      "recvonly",
+      "recvonly",
+    ]);
+
+    expect(await host.toggleMic()).toBe(false);
+    expect(requested).toEqual(["audio"]);
+    expect(host.getSnapshot().muted).toBe(false);
+    expect(host.getSnapshot().localStream?.getAudioTracks()).toHaveLength(1);
+    expect(hostPcs[0].transceivers[0].direction).toBe("sendrecv");
+    expect(hostPcs[0].transceivers[0].sender.track).toBe(fakeAudio);
+
+    expect(await host.toggleCamera()).toBe(false);
+    expect(requested).toEqual(["audio", "video"]);
+    expect(host.getSnapshot().cameraOff).toBe(false);
+    expect(host.getSnapshot().localStream?.getVideoTracks()).toHaveLength(1);
+    expect(hostPcs[0].transceivers[1].direction).toBe("sendrecv");
+    expect(hostPcs[0].transceivers[1].sender.track).toBe(fakeVideo);
+  });
+
+  it("reports permission failure and retries when tapped again", async () => {
+    const transport = new MockSignalingTransport();
+    let allow = false;
+    const manager = makeManager(
+      "host",
+      transport,
+      "a-host",
+      "host-s",
+      "Host",
+      null,
+      [],
+      undefined,
+      {
+        requestMediaTrack: async (kind) => {
+          if (!allow) {
+            throw new DOMException("Permission denied", "NotAllowedError");
+          }
+          return kind === "audio" ? makeStream().audio : makeStream().video;
+        },
+      },
+    );
+
+    manager.start();
+    expect(await manager.toggleMic()).toBe(true);
+    expect(manager.getSnapshot().muted).toBe(true);
+    expect(manager.getSnapshot().message).toContain("permission is blocked");
+
+    allow = true;
+    expect(await manager.toggleMic()).toBe(false);
+    expect(manager.getSnapshot().muted).toBe(false);
+    expect(manager.getSnapshot().message).toBeNull();
   });
 
   it("keeps tracks alive for StrictMode cleanup and stops them on leave", () => {

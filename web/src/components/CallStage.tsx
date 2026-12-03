@@ -51,15 +51,19 @@ const TERMINAL_STATUSES = new Set<CallStatus>([
   "ended",
 ]);
 
-function initialSnapshot(role: CallRole): CallSnapshot {
+function initialSnapshot(role: CallRole, stream: MediaStream | null): CallSnapshot {
+  const audio = stream?.getAudioTracks()[0];
+  const video = stream?.getVideoTracks()[0];
   return {
     status: "connecting",
     message: null,
     participants: [],
     remoteName: null,
     remoteStream: null,
-    muted: true,
-    cameraOff: true,
+    localStream: stream,
+    pendingMedia: null,
+    muted: audio ? !audio.enabled : true,
+    cameraOff: video ? !video.enabled : true,
     role,
     maxParticipants: MAX_PARTICIPANTS,
     transportLabel: "Connecting",
@@ -143,6 +147,7 @@ export interface CallStageProps {
   role: CallRole;
   displayName: string;
   stream: MediaStream | null;
+  onLocalStreamChange?: (stream: MediaStream | null) => void;
   onLeave: () => void;
 }
 
@@ -151,9 +156,12 @@ export function CallStage({
   role,
   displayName,
   stream,
+  onLocalStreamChange,
   onLeave,
 }: CallStageProps) {
-  const [snapshot, setSnapshot] = useState<CallSnapshot>(() => initialSnapshot(role));
+  const [snapshot, setSnapshot] = useState<CallSnapshot>(() =>
+    initialSnapshot(role, stream),
+  );
   const [copyState, setCopyState] = useState<"idle" | "copied" | "error">("idle");
   const [peerLeftDismissed, setPeerLeftDismissed] = useState(false);
   const [usingLocalRelay, setUsingLocalRelay] = useState(false);
@@ -181,7 +189,7 @@ export function CallStage({
     const manager = createManager(currentSessionId);
     if (!manager) {
       setSnapshot({
-        ...initialSnapshot(role),
+        ...initialSnapshot(role, stream),
         status: "signaling-error",
         message: "Could not open this meeting room. Leave and try again.",
       });
@@ -231,8 +239,9 @@ export function CallStage({
   }, []);
 
   useEffect(() => {
-    if (localVideoRef.current) localVideoRef.current.srcObject = stream;
-  }, [stream]);
+    if (localVideoRef.current) localVideoRef.current.srcObject = snapshot.localStream;
+    onLocalStreamChange?.(snapshot.localStream);
+  }, [snapshot.localStream, onLocalStreamChange]);
 
   useEffect(() => {
     if (snapshot.status !== "peer-left") setPeerLeftDismissed(false);
@@ -277,14 +286,18 @@ export function CallStage({
     onLeave();
   };
 
-  const hasLocalAudio = (stream?.getAudioTracks().length ?? 0) > 0;
-  const hasLocalVideo = (stream?.getVideoTracks().length ?? 0) > 0;
+  const hasLocalAudio =
+    snapshot.localStream?.getAudioTracks().some((track) => track.readyState !== "ended") ??
+    false;
+  const hasLocalVideo =
+    snapshot.localStream?.getVideoTracks().some((track) => track.readyState !== "ended") ??
+    false;
   const mediaWarning = !hasLocalAudio && !hasLocalVideo
-    ? "No camera or microphone is available. You can still stay in the call and listen."
+    ? "No camera or microphone is connected yet. Tap Mic or Camera below to grant permission."
     : !hasLocalAudio
-      ? "No microphone is available. You can still use your camera."
+      ? "No microphone is connected yet. Tap Mic below to grant permission."
       : !hasLocalVideo
-        ? "No camera is available. You can still use your microphone."
+        ? "No camera is connected yet. Tap Camera below to grant permission."
         : null;
   const copyLabel =
     copyState === "copied" ? "Copied" : copyState === "error" ? "Copy failed" : "Copy invite";
@@ -465,19 +478,21 @@ export function CallStage({
           <div className="mx-auto flex w-full max-w-lg items-stretch justify-center gap-1 sm:max-w-none sm:gap-2">
             <ControlButton
               icon={snapshot.muted ? "mic-off" : "mic"}
-              label="Mic"
+              label={snapshot.pendingMedia === "audio" ? "Asking…" : "Mic"}
               ariaLabel={snapshot.muted ? "Unmute microphone" : "Mute microphone"}
               pressed={!snapshot.muted}
+              disabled={snapshot.pendingMedia === "audio"}
               tone={snapshot.muted ? "off" : "default"}
-              onClick={() => managerRef.current?.toggleMic()}
+              onClick={() => void managerRef.current?.toggleMic()}
             />
             <ControlButton
               icon={snapshot.cameraOff ? "camera-off" : "camera"}
-              label="Camera"
+              label={snapshot.pendingMedia === "video" ? "Asking…" : "Camera"}
               ariaLabel={snapshot.cameraOff ? "Turn camera on" : "Turn camera off"}
               pressed={!snapshot.cameraOff}
+              disabled={snapshot.pendingMedia === "video"}
               tone={snapshot.cameraOff ? "off" : "default"}
-              onClick={() => managerRef.current?.toggleCamera()}
+              onClick={() => void managerRef.current?.toggleCamera()}
             />
             <ControlButton
               icon={copyState === "copied" ? "check" : "copy"}
@@ -691,6 +706,7 @@ interface ControlButtonProps {
   ariaLabel: string;
   onClick: () => void;
   pressed?: boolean;
+  disabled?: boolean;
   tone?: "default" | "off" | "leave";
 }
 
@@ -700,6 +716,7 @@ function ControlButton({
   ariaLabel,
   onClick,
   pressed,
+  disabled = false,
   tone = "default",
 }: ControlButtonProps) {
   const tones = {
@@ -712,10 +729,11 @@ function ControlButton({
     <button
       type="button"
       onClick={onClick}
+      disabled={disabled}
       aria-label={ariaLabel}
       aria-pressed={pressed}
       title={ariaLabel}
-      className={`flex min-h-11 min-w-0 flex-1 flex-col items-center justify-center gap-1 rounded-xl px-1.5 py-2 text-[10px] font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white focus-visible:ring-offset-2 focus-visible:ring-offset-neutral-900 sm:min-w-[76px] sm:flex-none sm:px-3 sm:text-[11px] ${tones[tone]}`}
+      className={`flex min-h-11 min-w-0 flex-1 flex-col items-center justify-center gap-1 rounded-xl px-1.5 py-2 text-[10px] font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white focus-visible:ring-offset-2 focus-visible:ring-offset-neutral-900 disabled:cursor-wait disabled:opacity-60 sm:min-w-[76px] sm:flex-none sm:px-3 sm:text-[11px] ${tones[tone]}`}
     >
       <Icon name={icon} size={20} />
       <span className="max-w-full truncate">{label}</span>

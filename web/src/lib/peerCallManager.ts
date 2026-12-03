@@ -46,6 +46,8 @@ export interface CallSnapshot {
   participants: RemoteParticipantSnapshot[];
   remoteName: string | null;
   remoteStream: MediaStream | null;
+  localStream: MediaStream | null;
+  pendingMedia: "audio" | "video" | null;
   muted: boolean;
   cameraOff: boolean;
   role: CallRole;
@@ -58,6 +60,10 @@ export type PeerConnectionFactory = (
   configuration: RTCConfiguration,
 ) => RTCPeerConnection;
 
+export type MediaTrackRequester = (
+  kind: "audio" | "video",
+) => Promise<MediaStreamTrack>;
+
 export interface PeerCallManagerOptions {
   transport: SignalingTransport;
   role: CallRole;
@@ -68,6 +74,7 @@ export interface PeerCallManagerOptions {
   maxParticipants?: number;
   logger?: ConnectionLogger;
   createPeerConnection?: PeerConnectionFactory;
+  requestMediaTrack?: MediaTrackRequester;
   iceServers?: RTCIceServer[];
   helloRetryMs?: number;
   readyRetryMs?: number;
@@ -131,6 +138,78 @@ function shortId(id: string): string {
 const defaultPeerConnectionFactory: PeerConnectionFactory = (configuration) =>
   new RTCPeerConnection(configuration);
 
+async function defaultRequestMediaTrack(
+  kind: "audio" | "video",
+): Promise<MediaStreamTrack> {
+  if (
+    typeof navigator === "undefined" ||
+    !navigator.mediaDevices?.getUserMedia
+  ) {
+    throw new DOMException(
+      "This browser does not expose camera or microphone access.",
+      "TypeError",
+    );
+  }
+  const constraints: MediaStreamConstraints =
+    kind === "audio"
+      ? { audio: true, video: false }
+      : {
+          audio: false,
+          video: {
+            facingMode: "user",
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+          },
+        };
+  const stream = await navigator.mediaDevices.getUserMedia(constraints);
+  const track =
+    kind === "audio"
+      ? stream.getAudioTracks()[0]
+      : stream.getVideoTracks()[0];
+  if (!track) {
+    stream.getTracks().forEach((t) => t.stop());
+    throw new DOMException(`No ${kind} device available`, "NotFoundError");
+  }
+  return track;
+}
+
+function formatMediaPermissionError(
+  kind: "audio" | "video",
+  error: unknown,
+): string {
+  const label = kind === "audio" ? "microphone" : "camera";
+  const button = kind === "audio" ? "Mic" : "Camera";
+  const name = error instanceof DOMException ? error.name : "";
+  switch (name) {
+    case "NotAllowedError":
+    case "SecurityError":
+      return `Your ${label} permission is blocked. Allow access from the browser address bar, then tap ${button} again.`;
+    case "NotFoundError":
+    case "OverconstrainedError":
+      return `No ${label} was found. Connect one, then tap ${button} again.`;
+    case "NotReadableError":
+    case "AbortError":
+      return `Your ${label} is busy in another app or tab. Close it there, then tap ${button} again.`;
+    case "TypeError":
+      return `This browser cannot access your ${label} here.`;
+    default:
+      return `Could not start your ${label}. Tap ${button} to try again.`;
+  }
+}
+
+function cloneMediaStream(stream: MediaStream | null): MediaStream | null {
+  if (!stream) return null;
+  const tracks = stream.getTracks();
+  if (typeof MediaStream !== "undefined") {
+    try {
+      return new MediaStream(tracks);
+    } catch {
+      return stream;
+    }
+  }
+  return stream;
+}
+
 /**
  * Owns signaling state and mesh RTCPeerConnections for one meeting tab
  * (up to `maxParticipants`, defaulting to 3).
@@ -145,10 +224,11 @@ export class PeerCallManager {
   private readonly participantId: string;
   private readonly sessionId: string;
   private readonly displayName: string;
-  private readonly localStream: MediaStream | null;
+  private localStream: MediaStream | null;
   private readonly maxParticipants: number;
   private readonly logger?: ConnectionLogger;
   private readonly createPeerConnection: PeerConnectionFactory;
+  private readonly requestMediaTrack: MediaTrackRequester;
   private readonly iceServers: RTCIceServer[];
   private readonly helloRetryMs: number;
   private readonly readyRetryMs: number;
@@ -167,6 +247,7 @@ export class PeerCallManager {
   private lastTransportState: SignalingConnectionState;
   private helloRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private statusNotice: string | null = null;
+  private readonly pendingMediaRequests = new Set<"audio" | "video">();
 
   constructor(options: PeerCallManagerOptions) {
     this.transport = options.transport;
@@ -179,6 +260,8 @@ export class PeerCallManager {
     this.logger = options.logger;
     this.createPeerConnection =
       options.createPeerConnection ?? defaultPeerConnectionFactory;
+    this.requestMediaTrack =
+      options.requestMediaTrack ?? defaultRequestMediaTrack;
     this.iceServers = options.iceServers ?? DEFAULT_ICE_SERVERS;
     this.helloRetryMs = options.helloRetryMs ?? 2000;
     this.readyRetryMs = options.readyRetryMs ?? 1200;
@@ -196,6 +279,8 @@ export class PeerCallManager {
       participants: [],
       remoteName: null,
       remoteStream: null,
+      localStream: this.localStream,
+      pendingMedia: null,
       muted: audio ? !audio.enabled : true,
       cameraOff: video ? !video.enabled : true,
       role: this.role,
@@ -233,12 +318,12 @@ export class PeerCallManager {
     this.syncStatus("Waiting for others to join.");
   }
 
-  toggleMic(): boolean {
-    const tracks = this.localStream?.getAudioTracks() ?? [];
+  async toggleMic(): Promise<boolean> {
+    const tracks = (this.localStream?.getAudioTracks() ?? []).filter(
+      (track) => track.readyState !== "ended",
+    );
     if (tracks.length === 0) {
-      this.logger?.warn("media", "Mic toggle ignored: no local audio track");
-      this.update({ message: "No microphone is available for this call." });
-      return this.snapshot.muted;
+      return this.acquireAndEnableTrack("audio");
     }
     const nextEnabled = !tracks[0].enabled;
     for (const track of tracks) track.enabled = nextEnabled;
@@ -247,18 +332,154 @@ export class PeerCallManager {
     return this.snapshot.muted;
   }
 
-  toggleCamera(): boolean {
-    const tracks = this.localStream?.getVideoTracks() ?? [];
+  async toggleCamera(): Promise<boolean> {
+    const tracks = (this.localStream?.getVideoTracks() ?? []).filter(
+      (track) => track.readyState !== "ended",
+    );
     if (tracks.length === 0) {
-      this.logger?.warn("media", "Camera toggle ignored: no local video track");
-      this.update({ message: "No camera is available for this call." });
-      return this.snapshot.cameraOff;
+      return this.acquireAndEnableTrack("video");
     }
     const nextEnabled = !tracks[0].enabled;
     for (const track of tracks) track.enabled = nextEnabled;
     this.logger?.info("media", `Camera ${nextEnabled ? "turned on" : "turned off"}`);
     this.update({ cameraOff: !nextEnabled, message: null });
     return this.snapshot.cameraOff;
+  }
+
+  private async acquireAndEnableTrack(kind: "audio" | "video"): Promise<boolean> {
+    if (this.disposed) {
+      return kind === "audio" ? this.snapshot.muted : this.snapshot.cameraOff;
+    }
+    if (this.pendingMediaRequests.has(kind)) {
+      return kind === "audio" ? this.snapshot.muted : this.snapshot.cameraOff;
+    }
+
+    this.pendingMediaRequests.add(kind);
+    this.logger?.info(
+      "media",
+      `No live ${kind} track; requesting permission in call`,
+    );
+    this.update({
+      pendingMedia: kind,
+      message:
+        kind === "audio"
+          ? "Requesting microphone permission…"
+          : "Requesting camera permission…",
+    });
+
+    try {
+      const track = await this.requestMediaTrack(kind);
+      if (this.disposed) {
+        track.stop();
+        return kind === "audio" ? this.snapshot.muted : this.snapshot.cameraOff;
+      }
+
+      track.enabled = true;
+      this.appendLocalTrack(track);
+      await this.attachLocalTrackToAllPeers(track);
+
+      this.logger?.info(
+        "media",
+        `Granted ${kind} permission in call`,
+        `track=${track.id.slice(0, 8)} peers=${this.peers.size}`,
+      );
+      this.update({
+        localStream: cloneMediaStream(this.localStream),
+        pendingMedia: null,
+        message: null,
+        ...(kind === "audio" ? { muted: false } : { cameraOff: false }),
+      });
+      return false;
+    } catch (error) {
+      const message = formatMediaPermissionError(kind, error);
+      this.logger?.warn("media", `In-call ${kind} permission failed`, message);
+      if (!this.disposed) {
+        this.update({
+          pendingMedia: null,
+          message,
+        });
+      }
+      return kind === "audio" ? this.snapshot.muted : this.snapshot.cameraOff;
+    } finally {
+      this.pendingMediaRequests.delete(kind);
+    }
+  }
+
+  private appendLocalTrack(track: MediaStreamTrack): void {
+    const existing = this.localStream?.getTracks() ?? [];
+    const kept = existing.filter(
+      (t) => !(t.kind === track.kind && t.readyState === "ended"),
+    );
+    if (typeof MediaStream !== "undefined") {
+      try {
+        this.localStream = new MediaStream([...kept, track]);
+        return;
+      } catch {
+        // Fall through to mutating the stream in unit test doubles.
+      }
+    }
+    if (this.localStream && "addTrack" in this.localStream) {
+      (this.localStream as MediaStream).addTrack(track);
+    } else {
+      this.localStream = {
+        getAudioTracks: () => (track.kind === "audio" ? [track] : kept.filter((t) => t.kind === "audio")),
+        getVideoTracks: () => (track.kind === "video" ? [track] : kept.filter((t) => t.kind === "video")),
+        getTracks: () => [...kept, track],
+      } as unknown as MediaStream;
+    }
+  }
+
+  private async attachLocalTrackToAllPeers(track: MediaStreamTrack): Promise<void> {
+    const kind = track.kind as "audio" | "video";
+    for (const peer of this.peers.values()) {
+      const pc = peer.pc;
+      if (!pc || pc.connectionState === "closed") continue;
+
+      const transceivers =
+        typeof pc.getTransceivers === "function" ? pc.getTransceivers() : [];
+      const matchingTransceiver = transceivers.find(
+        (t) =>
+          t.sender?.track?.kind === kind || t.receiver?.track?.kind === kind,
+      );
+
+      if (matchingTransceiver) {
+        const directionWasRecvOnly =
+          matchingTransceiver.direction === "recvonly" ||
+          matchingTransceiver.direction === "inactive";
+        if (directionWasRecvOnly) {
+          matchingTransceiver.direction = "sendrecv";
+        }
+        await matchingTransceiver.sender.replaceTrack(track);
+        this.logger?.info(
+          "webrtc",
+          `Attached ${kind} track to ${peer.displayName} via transceiver`,
+          `renegotiate=${String(directionWasRecvOnly)}`,
+        );
+        if (directionWasRecvOnly) {
+          void this.negotiate(peer);
+        }
+        continue;
+      }
+
+      const senders = typeof pc.getSenders === "function" ? pc.getSenders() : [];
+      const matchingSender = senders.find((s) => s.track?.kind === kind);
+      if (matchingSender) {
+        await matchingSender.replaceTrack(track);
+        this.logger?.info(
+          "webrtc",
+          `Replaced ${kind} track on sender for ${peer.displayName}`,
+        );
+        continue;
+      }
+
+      if (this.localStream) {
+        pc.addTrack(track, this.localStream);
+        this.logger?.info(
+          "webrtc",
+          `Added new ${kind} track to ${peer.displayName}`,
+        );
+      }
+    }
   }
 
   /** Closes signaling and peers without stopping the preview stream. */

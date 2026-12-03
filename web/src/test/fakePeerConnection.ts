@@ -15,6 +15,14 @@ export class FakePeerConnection {
   iceRestarted = false;
   addedTracks: MediaStreamTrack[] = [];
   addedTransceivers: Array<{ kind: string; direction: string }> = [];
+  transceivers: Array<{
+    direction: RTCRtpTransceiverDirection;
+    sender: {
+      track: MediaStreamTrack | null;
+      replaceTrack: (track: MediaStreamTrack | null) => Promise<void>;
+    };
+    receiver: { track: { kind: string } };
+  }> = [];
   addedCandidates: RTCIceCandidateInit[] = [];
 
   onicecandidate: ((event: { candidate: RTCIceCandidate | null }) => void) | null = null;
@@ -82,11 +90,25 @@ export class FakePeerConnection {
     kind: string,
     init?: RTCRtpTransceiverInit,
   ): RTCRtpTransceiver {
-    this.addedTransceivers.push({
-      kind,
-      direction: init?.direction ?? "sendrecv",
-    });
-    return {} as RTCRtpTransceiver;
+    const direction = init?.direction ?? "sendrecv";
+    this.addedTransceivers.push({ kind, direction });
+    const sender = {
+      track: null as MediaStreamTrack | null,
+      replaceTrack: async (nextTrack: MediaStreamTrack | null) => {
+        sender.track = nextTrack;
+      },
+    };
+    const transceiver = {
+      direction,
+      sender,
+      receiver: { track: { kind } },
+    };
+    this.transceivers.push(transceiver);
+    return transceiver as unknown as RTCRtpTransceiver;
+  }
+
+  getTransceivers(): RTCRtpTransceiver[] {
+    return this.transceivers as unknown as RTCRtpTransceiver[];
   }
 
   getSenders(): RTCRtpSender[] {

@@ -31,7 +31,7 @@ const NAV: NavItem[] = [
   },
 ];
 
-const ABOUT = "One-to-one browser video meetings on FreeAppStore.";
+const ABOUT = "Group browser video meetings for up to 3 people on FreeAppStore.";
 
 interface JoinedCall {
   displayName: string;
@@ -187,7 +187,7 @@ function LandingScreen({ onCreateMeeting, onOpenInvite }: LandingProps) {
         <section>
           <p className="inline-flex items-center gap-2 rounded-full bg-accent-soft px-3 py-1 text-xs font-semibold text-accent-deep">
             <Icon name="users" size={14} />
-            One-to-one meetings
+            Group meetings · up to 3 people
           </p>
           <h1 className="mt-4 text-3xl font-semibold leading-tight text-ink sm:text-4xl">
             Meet face to face,
@@ -222,15 +222,20 @@ function LandingScreen({ onCreateMeeting, onOpenInvite }: LandingProps) {
           className="relative overflow-hidden rounded-2xl border border-line bg-[radial-gradient(circle_at_30%_20%,#1e3a8a,#030712)] p-4 shadow-lg"
         >
           <div className="aspect-video rounded-xl border border-white/10 bg-black/20 p-3">
-            <div className="grid h-full grid-cols-2 gap-2">
+            <div className="grid h-full grid-cols-3 gap-2">
               <div className="flex items-center justify-center rounded-lg bg-white/10">
-                <span className="flex h-12 w-12 items-center justify-center rounded-full bg-white/15 text-sm font-semibold text-white">
+                <span className="flex h-11 w-11 items-center justify-center rounded-full bg-white/15 text-sm font-semibold text-white">
                   AC
                 </span>
               </div>
-              <div className="flex items-center justify-center rounded-lg bg-white/5">
-                <span className="flex h-12 w-12 items-center justify-center rounded-full bg-white/10 text-sm font-semibold text-white/80">
+              <div className="flex items-center justify-center rounded-lg bg-white/10">
+                <span className="flex h-11 w-11 items-center justify-center rounded-full bg-white/10 text-sm font-semibold text-white/90">
                   JM
+                </span>
+              </div>
+              <div className="flex items-center justify-center rounded-lg bg-white/5">
+                <span className="flex h-11 w-11 items-center justify-center rounded-full bg-white/10 text-sm font-semibold text-white/75">
+                  SK
                 </span>
               </div>
             </div>
@@ -240,7 +245,7 @@ function LandingScreen({ onCreateMeeting, onOpenInvite }: LandingProps) {
               <span className="h-2 w-2 rounded-full bg-mint" />
               Camera check before you join
             </span>
-            <span>2 people max</span>
+            <span>Up to 3 people</span>
           </div>
         </section>
       </div>

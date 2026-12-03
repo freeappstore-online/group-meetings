@@ -355,7 +355,7 @@ export function LobbyScreen({
             </span>
             <div>
               <h2 className="text-base font-semibold text-ink">Join the meeting</h2>
-              <p className="text-xs text-muted">Two people per room in this version.</p>
+              <p className="text-xs text-muted">Up to 3 people per room.</p>
             </div>
           </div>
 
@@ -454,7 +454,7 @@ export function LobbyScreen({
           <p className="mt-4 flex items-start gap-2 rounded-md bg-paper-deep p-2.5 text-[11px] leading-relaxed text-muted">
             <Icon name="shield" size={14} className="mt-0.5 shrink-0" />
             <span>
-              The invite link is the key to this room. Share it only with the person you want
+              The invite link is the key to this room. Share it only with the people you want
               to meet.
             </span>
           </p>
